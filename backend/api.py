@@ -1,0 +1,1146 @@
+"""REST API Router for iMagnum 90+ AR Control Tower."""
+
+from __future__ import annotations
+
+import base64
+import json
+import sqlite3
+from datetime import date, datetime
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import parse_qs, urlparse
+
+from backend.ai_engine import (
+    answer_ai_query,
+    draft_ai_escalation_email,
+    generate_ai_recommendations,
+    score_claim,
+)
+from backend.db import (
+    ACTION_CODES,
+    AGING_BUCKETS,
+    INVENTORY_STATUSES,
+    ROLES,
+    STATUS_CODES,
+    build_claim_where,
+    get_conn,
+    log_audit,
+)
+from backend.exporter import (
+    build_csv_bytes,
+    build_printable_report_html,
+    build_xlsx_bytes,
+)
+from backend.importer import import_aging_file
+from backend.rbac import (
+    DEFAULT_ROLE_ACTORS,
+    get_permissions,
+    has_permission,
+    normalize_role,
+)
+
+FILTER_KEYS = (
+    "client_id",
+    "client",
+    "payer",
+    "provider",
+    "location",
+    "collector",
+    "priority",
+    "status_code",
+    "action_code",
+    "aging_bucket",
+    "inventory_status",
+    "queue",
+    "search",
+)
+
+
+def extract_filters(query: Dict[str, List[str]]) -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
+    for k in FILTER_KEYS:
+        vals = query.get(k)
+        if vals and vals[0].strip():
+            out[k] = vals[0].strip()
+    return out
+
+
+def compute_kpis_and_breakdowns(conn: sqlite3.Connection, filters: Dict[str, Any]) -> Dict[str, Any]:
+    where_sql, params = build_claim_where(filters)
+    claims = [
+        dict(r)
+        for r in conn.execute(
+            f"""
+            SELECT c.*, cl.client_name, cl.client_code, cl.high_dollar_threshold, cl.target_90_pct
+            FROM claims c
+            JOIN clients cl ON c.client_id = cl.id
+            WHERE {where_sql}
+            """,
+            params,
+        ).fetchall()
+    ]
+
+    total_ar = 0.0
+    total_90_ar = 0.0
+    high_dollar_count = 0
+    high_dollar_ar = 0.0
+    no_touch_count = 0
+    no_touch_ar = 0.0
+    nearing_tfl_count = 0
+    nearing_tfl_ar = 0.0
+    exceeding_tfl_count = 0
+    exceeding_tfl_ar = 0.0
+
+    bucket_map = {b: {"bucket": b, "amount": 0.0, "count": 0} for b in AGING_BUCKETS}
+    payer_map: Dict[str, Dict[str, Any]] = {}
+    status_map: Dict[str, Dict[str, Any]] = {}
+    collector_map: Dict[str, Dict[str, Any]] = {}
+
+    for c in claims:
+        bal = float(c["claim_balance"])
+        is_90 = c["aging_days"] > 90
+        total_ar += bal
+        if is_90:
+            total_90_ar += bal
+
+        b_key = c["aging_bucket"] if c["aging_bucket"] in bucket_map else "180+"
+        bucket_map[b_key]["amount"] += bal
+        bucket_map[b_key]["count"] += 1
+
+        if bal >= float(c["high_dollar_threshold"] or 5000.0):
+            high_dollar_count += 1
+            high_dollar_ar += bal
+
+        is_nt = c["inventory_status"] == "No Touch" or not (c["worked_by"] or "").strip()
+        if is_nt:
+            no_touch_count += 1
+            no_touch_ar += bal
+
+        if c["nearing_tfl"]:
+            nearing_tfl_count += 1
+            nearing_tfl_ar += bal
+        if c["exceeding_tfl"]:
+            exceeding_tfl_count += 1
+            exceeding_tfl_ar += bal
+
+        pm = payer_map.setdefault(c["payer"], {"payer": c["payer"], "total_ar": 0.0, "ar_90_plus": 0.0, "count": 0})
+        pm["total_ar"] += bal
+        pm["count"] += 1
+        if is_90:
+            pm["ar_90_plus"] += bal
+
+        if is_90:
+            sc = c["status_code"] or "UNSPECIFIED"
+            sm = status_map.setdefault(sc, {"status_code": sc, "amount": 0.0, "count": 0})
+            sm["amount"] += bal
+            sm["count"] += 1
+
+        col_name = (c["worked_by"] or "").strip() or "Unassigned"
+        cm = collector_map.setdefault(col_name, {"collector": col_name, "total_ar": 0.0, "ar_90_plus": 0.0, "count": 0})
+        cm["total_ar"] += bal
+        cm["count"] += 1
+        if is_90:
+            cm["ar_90_plus"] += bal
+
+    pct_90_plus = round((total_90_ar / total_ar * 100.0), 2) if total_ar > 0 else 0.0
+
+    # Recovery % scoped by client_id or payer if filtered
+    rec_clauses = ["1=1"]
+    rec_params: List[Any] = []
+    if filters.get("client_id"):
+        rec_clauses.append("client_id = ?")
+        rec_params.append(int(filters["client_id"]))
+    if filters.get("payer"):
+        rec_clauses.append("payer = ?")
+        rec_params.append(filters["payer"])
+    rec_row = conn.execute(
+        f"SELECT COALESCE(SUM(expected_amount), 0) AS exp_amt, COALESCE(SUM(recovered_amount), 0) AS rec_amt FROM recoveries WHERE {' AND '.join(rec_clauses)}",
+        rec_params,
+    ).fetchone()
+    exp_amt = float(rec_row["exp_amt"])
+    rec_amt = float(rec_row["rec_amt"])
+    recovery_pct = round((rec_amt / exp_amt * 100.0), 1) if exp_amt > 0 else 0.0
+
+    f_clauses = ["status IN ('Open', 'In Progress', 'Escalated')"]
+    f_params: List[Any] = []
+    if filters.get("client_id"):
+        f_clauses.append("client_id = ?")
+        f_params.append(int(filters["client_id"]))
+    open_findings = conn.execute(
+        f"SELECT COUNT(*) FROM findings WHERE {' AND '.join(f_clauses)}", f_params
+    ).fetchone()[0]
+
+    a_clauses = ["status IN ('Open', 'In Progress')"]
+    a_params: List[Any] = []
+    if filters.get("client_id"):
+        a_clauses.append("client_id = ?")
+        a_params.append(int(filters["client_id"]))
+    open_actions = conn.execute(
+        f"SELECT COUNT(*) FROM actions WHERE {' AND '.join(a_clauses)}", a_params
+    ).fetchone()[0]
+
+    payer_list = sorted(payer_map.values(), key=lambda x: x["ar_90_plus"], reverse=True)
+    for p in payer_list:
+        p["total_ar"] = round(p["total_ar"], 2)
+        p["ar_90_plus"] = round(p["ar_90_plus"], 2)
+        p["pct_90_plus"] = round((p["ar_90_plus"] / p["total_ar"] * 100.0), 1) if p["total_ar"] > 0 else 0.0
+
+    status_list = sorted(status_map.values(), key=lambda x: x["amount"], reverse=True)[:8]
+    for s in status_list:
+        s["amount"] = round(s["amount"], 2)
+
+    collector_list = sorted(collector_map.values(), key=lambda x: x["ar_90_plus"], reverse=True)
+    for col in collector_list:
+        col["total_ar"] = round(col["total_ar"], 2)
+        col["ar_90_plus"] = round(col["ar_90_plus"], 2)
+
+    buckets_out = [
+        {
+            "bucket": b,
+            "amount": round(bucket_map[b]["amount"], 2),
+            "count": bucket_map[b]["count"],
+            "is_90_plus": b in ("91-120", "121-180", "180+"),
+        }
+        for b in AGING_BUCKETS
+    ]
+
+    trends = [
+        dict(r)
+        for r in conn.execute(
+            "SELECT month_label, total_ar, ar_90_plus, pct_90_plus, recovered_amount FROM monthly_trends ORDER BY month_label"
+        ).fetchall()
+    ]
+
+    return {
+        "kpis": {
+            "total_ar": round(total_ar, 2),
+            "total_90_ar": round(total_90_ar, 2),
+            "pct_90_plus": pct_90_plus,
+            "recovery_pct": recovery_pct,
+            "recovered_amount": round(rec_amt, 2),
+            "high_dollar_count": high_dollar_count,
+            "high_dollar_ar": round(high_dollar_ar, 2),
+            "no_touch_count": no_touch_count,
+            "no_touch_ar": round(no_touch_ar, 2),
+            "nearing_tfl_count": nearing_tfl_count,
+            "nearing_tfl_ar": round(nearing_tfl_ar, 2),
+            "exceeding_tfl_count": exceeding_tfl_count,
+            "exceeding_tfl_ar": round(exceeding_tfl_ar, 2),
+            "open_findings": open_findings,
+            "open_actions": open_actions,
+            "total_claims": len(claims),
+        },
+        "aging_buckets": buckets_out,
+        "payer_breakdown": payer_list,
+        "status_breakdown": status_list,
+        "collector_breakdown": collector_list,
+        "monthly_trends": trends,
+    }
+
+
+def _json_resp(status: int, payload: Any) -> Tuple[int, str, bytes]:
+    return status, "application/json; charset=utf-8", json.dumps(payload, default=str).encode("utf-8")
+
+
+def handle_api_request(
+    method: str,
+    raw_path: str,
+    headers: Dict[str, str],
+    body_bytes: bytes,
+    db_path: Optional[Path] = None,
+) -> Tuple[int, str, bytes, Dict[str, str]]:
+    """Route an HTTP API request and return (status, content_type, body_bytes, extra_headers)."""
+    parsed = urlparse(raw_path)
+    path = parsed.path.rstrip("/")
+    query = parse_qs(parsed.query)
+
+    role = normalize_role(headers.get("X-Role") or headers.get("x-role"))
+    actor = (headers.get("X-Actor") or headers.get("x-actor") or DEFAULT_ROLE_ACTORS.get(role, "Sriram Levan")).strip()
+
+    extra_headers: Dict[str, str] = {}
+
+    def require_perm(perm: str) -> Optional[Tuple[int, str, bytes, Dict[str, str]]]:
+        if not has_permission(role, perm):
+            st, ct, bd = _json_resp(403, {"error": f"Role '{role}' lacks permission '{perm}'."})
+            return st, ct, bd, extra_headers
+        return None
+
+    def parse_json_body() -> Dict[str, Any]:
+        if not body_bytes:
+            return {}
+        return json.loads(body_bytes.decode("utf-8"))
+
+    with get_conn(db_path) as conn:
+        # 1. Health & Session
+        if method == "GET" and path == "/api/health":
+            c_cnt = conn.execute("SELECT COUNT(*) FROM clients").fetchone()[0]
+            clm_cnt = conn.execute("SELECT COUNT(*) FROM claims").fetchone()[0]
+            st, ct, bd = _json_resp(
+                200,
+                {
+                    "status": "ok",
+                    "app": "iMagnum 90+ AR Control Tower",
+                    "clients_count": c_cnt,
+                    "claims_count": clm_cnt,
+                    "target_90_pct": 5.0,
+                },
+            )
+            return st, ct, bd, extra_headers
+
+        if method == "GET" and path == "/api/session":
+            users = [dict(r) for r in conn.execute("SELECT id, username, full_name, email, role FROM users ORDER BY id").fetchall()]
+            st, ct, bd = _json_resp(
+                200,
+                {
+                    "role": role,
+                    "actor": actor,
+                    "permissions": get_permissions(role),
+                    "available_roles": ROLES,
+                    "users": users,
+                },
+            )
+            return st, ct, bd, extra_headers
+
+        # 2. Filter Options
+        if method == "GET" and path == "/api/filters/options":
+            clients = [
+                dict(r)
+                for r in conn.execute("SELECT id, client_code, client_name FROM clients ORDER BY client_name").fetchall()
+            ]
+            payers = [r[0] for r in conn.execute("SELECT DISTINCT payer FROM claims ORDER BY payer").fetchall()]
+            providers = [r[0] for r in conn.execute("SELECT DISTINCT provider FROM claims ORDER BY provider").fetchall()]
+            locations = [r[0] for r in conn.execute("SELECT DISTINCT location FROM claims ORDER BY location").fetchall()]
+            collectors = [
+                r[0]
+                for r in conn.execute(
+                    "SELECT DISTINCT CASE WHEN worked_by='' THEN 'Unassigned' ELSE worked_by END AS col FROM claims ORDER BY col"
+                ).fetchall()
+            ]
+            st, ct, bd = _json_resp(
+                200,
+                {
+                    "clients": clients,
+                    "payers": payers,
+                    "providers": providers,
+                    "locations": locations,
+                    "collectors": collectors,
+                    "priorities": ["Critical", "High", "Medium", "Low"],
+                    "status_codes": STATUS_CODES,
+                    "action_codes": ACTION_CODES,
+                    "aging_buckets": AGING_BUCKETS,
+                    "inventory_statuses": INVENTORY_STATUSES,
+                },
+            )
+            return st, ct, bd, extra_headers
+
+        # 3. Executive Dashboard
+        if method == "GET" and path == "/api/dashboard":
+            filters = extract_filters(query)
+            summary = compute_kpis_and_breakdowns(conn, filters)
+            ai_recs = generate_ai_recommendations(conn, filters)
+            st, ct, bd = _json_resp(200, {**summary, "ai": ai_recs})
+            return st, ct, bd, extra_headers
+
+        # 4. Leadership Dashboard (100+ client portfolio)
+        if method == "GET" and path == "/api/leadership":
+            denied = require_perm("view_leadership")
+            if denied:
+                return denied
+            search = (query.get("search", [""])[0]).strip().lower()
+            compliance = (query.get("compliance", ["all"])[0]).strip()
+            ops_mgr = (query.get("ops_manager", [""])[0]).strip()
+            region = (query.get("region", [""])[0]).strip()
+
+            rows = conn.execute(
+                """
+                SELECT
+                    cl.id, cl.client_code, cl.client_name, cl.specialty, cl.region,
+                    cl.ops_manager, cl.supervisor, cl.target_90_pct, cl.high_dollar_threshold, cl.status,
+                    COUNT(c.id) AS claim_count,
+                    COALESCE(SUM(c.claim_balance), 0) AS total_ar,
+                    COALESCE(SUM(CASE WHEN c.aging_days > 90 THEN c.claim_balance ELSE 0 END), 0) AS ar_90_plus,
+                    COALESCE(SUM(CASE WHEN c.nearing_tfl = 1 OR c.exceeding_tfl = 1 THEN c.claim_balance ELSE 0 END), 0) AS tfl_risk_ar,
+                    COALESCE(SUM(CASE WHEN c.inventory_status = 'No Touch' OR c.worked_by = '' THEN c.claim_balance ELSE 0 END), 0) AS no_touch_ar,
+                    COALESCE(SUM(CASE WHEN c.claim_balance >= cl.high_dollar_threshold AND c.aging_days > 90 THEN c.claim_balance ELSE 0 END), 0) AS high_dollar_90_ar
+                FROM clients cl
+                LEFT JOIN claims c ON c.client_id = cl.id
+                GROUP BY cl.id
+                ORDER BY ar_90_plus DESC
+                """
+            ).fetchall()
+
+            portfolio = []
+            compliant_cnt = 0
+            watch_cnt = 0
+            critical_cnt = 0
+            ops_scores: Dict[str, Dict[str, Any]] = {}
+
+            for r in rows:
+                d = dict(r)
+                t_ar = float(d["total_ar"])
+                a90 = float(d["ar_90_plus"])
+                pct = round((a90 / t_ar * 100.0), 2) if t_ar > 0 else 0.0
+                target = float(d["target_90_pct"] or 5.0)
+                gap = round(max(0.0, a90 - (t_ar * target / 100.0)), 2)
+
+                if pct <= target:
+                    tier = "Compliant"
+                    compliant_cnt += 1
+                elif pct <= 7.5:
+                    tier = "Watch"
+                    watch_cnt += 1
+                else:
+                    tier = "Critical"
+                    critical_cnt += 1
+
+                om = ops_scores.setdefault(
+                    d["ops_manager"],
+                    {"ops_manager": d["ops_manager"], "clients": 0, "compliant": 0, "total_ar": 0.0, "ar_90_plus": 0.0},
+                )
+                om["clients"] += 1
+                if pct <= target:
+                    om["compliant"] += 1
+                om["total_ar"] += t_ar
+                om["ar_90_plus"] += a90
+
+                d["total_ar"] = round(t_ar, 2)
+                d["ar_90_plus"] = round(a90, 2)
+                d["pct_90_plus"] = pct
+                d["gap_to_target"] = gap
+                d["compliance_tier"] = tier
+
+                if search and search not in d["client_name"].lower() and search not in d["client_code"].lower() and search not in d["specialty"].lower():
+                    continue
+                if compliance == "compliant" and tier != "Compliant":
+                    continue
+                if compliance == "above_target" and tier == "Compliant":
+                    continue
+                if compliance == "critical" and tier != "Critical":
+                    continue
+                if ops_mgr and d["ops_manager"] != ops_mgr:
+                    continue
+                if region and d["region"] != region:
+                    continue
+                portfolio.append(d)
+
+            ops_list = []
+            for om in ops_scores.values():
+                om["pct_90_plus"] = round((om["ar_90_plus"] / om["total_ar"] * 100.0), 2) if om["total_ar"] > 0 else 0.0
+                om["total_ar"] = round(om["total_ar"], 2)
+                om["ar_90_plus"] = round(om["ar_90_plus"], 2)
+                ops_list.append(om)
+            ops_list.sort(key=lambda x: x["pct_90_plus"])
+
+            trends = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT month_label, total_ar, ar_90_plus, pct_90_plus, recovered_amount FROM monthly_trends ORDER BY month_label"
+                ).fetchall()
+            ]
+            st, ct, bd = _json_resp(
+                200,
+                {
+                    "summary": {
+                        "total_clients": len(rows),
+                        "compliant_count": compliant_cnt,
+                        "watch_count": watch_cnt,
+                        "critical_count": critical_cnt,
+                        "compliance_rate": round((compliant_cnt / len(rows) * 100.0), 1) if rows else 0.0,
+                    },
+                    "ops_scorecard": ops_list,
+                    "monthly_trends": trends,
+                    "clients": portfolio,
+                },
+            )
+            return st, ct, bd, extra_headers
+
+        # 5. Client Master CRUD
+        if method == "GET" and path == "/api/clients":
+            search = (query.get("search", [""])[0]).strip().lower()
+            rows = conn.execute(
+                """
+                SELECT cl.*,
+                    COUNT(c.id) AS claim_count,
+                    COALESCE(SUM(c.claim_balance), 0) AS total_ar,
+                    COALESCE(SUM(CASE WHEN c.aging_days > 90 THEN c.claim_balance ELSE 0 END), 0) AS ar_90_plus
+                FROM clients cl
+                LEFT JOIN claims c ON c.client_id = cl.id
+                GROUP BY cl.id
+                ORDER BY cl.id
+                """
+            ).fetchall()
+            items = []
+            for r in rows:
+                d = dict(r)
+                t_ar = float(d["total_ar"])
+                a90 = float(d["ar_90_plus"])
+                d["total_ar"] = round(t_ar, 2)
+                d["ar_90_plus"] = round(a90, 2)
+                d["pct_90_plus"] = round((a90 / t_ar * 100.0), 2) if t_ar > 0 else 0.0
+                if search and search not in d["client_name"].lower() and search not in d["client_code"].lower():
+                    continue
+                items.append(d)
+            st, ct, bd = _json_resp(200, {"clients": items, "total": len(items)})
+            return st, ct, bd, extra_headers
+
+        if method == "POST" and path == "/api/clients":
+            denied = require_perm("manage_clients")
+            if denied:
+                return denied
+            data = parse_json_body()
+            code = (data.get("client_code") or "").strip()
+            name = (data.get("client_name") or "").strip()
+            if not code or not name:
+                st, ct, bd = _json_resp(400, {"error": "client_code and client_name are required."})
+                return st, ct, bd, extra_headers
+            conn.execute(
+                """
+                INSERT INTO clients (
+                    client_code, client_name, specialty, region, ops_manager, supervisor,
+                    target_90_pct, high_dollar_threshold, tfl_warning_days, status
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    code,
+                    name,
+                    data.get("specialty") or "Multi-Specialty",
+                    data.get("region") or "Southwest",
+                    data.get("ops_manager") or "Maya Patel",
+                    data.get("supervisor") or "Derek Vance",
+                    float(data.get("target_90_pct") or 5.0),
+                    float(data.get("high_dollar_threshold") or 5000.0),
+                    int(data.get("tfl_warning_days") or 30),
+                    data.get("status") or "Active",
+                ),
+            )
+            new_id = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+            log_audit(conn, actor, role, "Client Master", "CLIENT_CREATED", code, f"Created client {name}")
+            st, ct, bd = _json_resp(201, {"id": new_id, "client_code": code, "client_name": name})
+            return st, ct, bd, extra_headers
+
+        # 6. Claims Inventory & Queues (High Dollar, No Touch, Nearing TFL, All Claims)
+        if method == "GET" and path == "/api/claims":
+            filters = extract_filters(query)
+            where_sql, params = build_claim_where(filters)
+            page = max(1, int(query.get("page", ["1"])[0]))
+            page_size = min(200, max(10, int(query.get("page_size", ["50"])[0])))
+            sort_by = query.get("sort", ["aging_days"])[0]
+            sort_col = {
+                "aging_days": "c.aging_days DESC, c.claim_balance DESC",
+                "claim_balance": "c.claim_balance DESC, c.aging_days DESC",
+                "tfl": "c.exceeding_tfl DESC, c.tfl_days_remaining ASC, c.claim_balance DESC",
+                "client": "cl.client_name ASC, c.claim_balance DESC",
+            }.get(sort_by, "c.aging_days DESC, c.claim_balance DESC")
+
+            total_cnt = conn.execute(
+                f"SELECT COUNT(*) FROM claims c JOIN clients cl ON c.client_id = cl.id WHERE {where_sql}",
+                params,
+            ).fetchone()[0]
+
+            offset = (page - 1) * page_size
+            rows = conn.execute(
+                f"""
+                SELECT c.*, cl.client_name, cl.client_code, cl.high_dollar_threshold
+                FROM claims c
+                JOIN clients cl ON c.client_id = cl.id
+                WHERE {where_sql}
+                ORDER BY {sort_col}
+                LIMIT ? OFFSET ?
+                """,
+                [*params, page_size, offset],
+            ).fetchall()
+
+            enriched = []
+            for r in rows:
+                d = dict(r)
+                d["is_high_dollar"] = d["claim_balance"] >= float(d["high_dollar_threshold"] or 5000.0)
+                d["is_no_touch"] = d["inventory_status"] == "No Touch" or not (d["worked_by"] or "").strip()
+                d.update(score_claim(d))
+                enriched.append(d)
+
+            st, ct, bd = _json_resp(
+                200,
+                {
+                    "claims": enriched,
+                    "total": total_cnt,
+                    "page": page,
+                    "page_size": page_size,
+                },
+            )
+            return st, ct, bd, extra_headers
+
+        if method == "PATCH" and path.startswith("/api/claims/"):
+            denied = require_perm("edit_claims")
+            if denied:
+                return denied
+            claim_id = path.split("/api/claims/", 1)[1]
+            data = parse_json_body()
+            existing = conn.execute("SELECT * FROM claims WHERE claim_id = ?", (claim_id,)).fetchone()
+            if not existing:
+                st, ct, bd = _json_resp(404, {"error": f"Claim {claim_id} not found."})
+                return st, ct, bd, extra_headers
+
+            worked_by = data.get("worked_by", existing["worked_by"])
+            inv_status = data.get("inventory_status", existing["inventory_status"])
+            action_code = data.get("action_code", existing["action_code"])
+            priority = data.get("priority", existing["priority"])
+            status_code = data.get("status_code", existing["status_code"])
+            last_touch = date(2026, 12, 8).isoformat() if worked_by else existing["last_touch_date"]
+
+            conn.execute(
+                """
+                UPDATE claims
+                SET worked_by=?, inventory_status=?, action_code=?, priority=?, status_code=?,
+                    last_touch_date=?, updated_at=datetime('now')
+                WHERE claim_id=?
+                """,
+                (worked_by, inv_status, action_code, priority, status_code, last_touch, claim_id),
+            )
+            log_audit(
+                conn,
+                actor,
+                role,
+                "Claim Inventory",
+                "CLAIM_UPDATED",
+                claim_id,
+                f"WorkedBy={worked_by}; Status={inv_status}; Action={action_code}; Priority={priority}",
+            )
+            st, ct, bd = _json_resp(200, {"claim_id": claim_id, "status": "updated"})
+            return st, ct, bd, extra_headers
+
+        if method == "POST" and path == "/api/claims/bulk-assign":
+            denied = require_perm("edit_claims")
+            if denied:
+                return denied
+            data = parse_json_body()
+            claim_ids = data.get("claim_ids") or []
+            worked_by = (data.get("worked_by") or "").strip()
+            inv_status = (data.get("inventory_status") or "In Progress").strip()
+            action_code = (data.get("action_code") or "").strip()
+            if not claim_ids or not worked_by:
+                st, ct, bd = _json_resp(400, {"error": "claim_ids and worked_by are required."})
+                return st, ct, bd, extra_headers
+            today_str = date(2026, 12, 8).isoformat()
+            for cid in claim_ids:
+                if action_code:
+                    conn.execute(
+                        "UPDATE claims SET worked_by=?, inventory_status=?, action_code=?, last_touch_date=?, updated_at=datetime('now') WHERE claim_id=?",
+                        (worked_by, inv_status, action_code, today_str, cid),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE claims SET worked_by=?, inventory_status=?, last_touch_date=?, updated_at=datetime('now') WHERE claim_id=?",
+                        (worked_by, inv_status, today_str, cid),
+                    )
+            log_audit(conn, actor, role, "No Touch Inventory", "BULK_ASSIGN", f"{len(claim_ids)} claims", f"Assigned to {worked_by}")
+            st, ct, bd = _json_resp(200, {"updated_count": len(claim_ids), "worked_by": worked_by})
+            return st, ct, bd, extra_headers
+
+        # 7. Aging Upload
+        if method == "GET" and path == "/api/aging-uploads":
+            rows = [
+                dict(r)
+                for r in conn.execute(
+                    """
+                    SELECT au.*, COALESCE(cl.client_name, 'Multi-Client Enterprise') AS client_name
+                    FROM aging_uploads au
+                    LEFT JOIN clients cl ON au.client_id = cl.id
+                    ORDER BY au.id DESC
+                    """
+                ).fetchall()
+            ]
+            st, ct, bd = _json_resp(200, {"uploads": rows})
+            return st, ct, bd, extra_headers
+
+        if method == "POST" and path == "/api/aging-uploads":
+            denied = require_perm("upload_aging")
+            if denied:
+                return denied
+            data = parse_json_body()
+            file_name = (data.get("file_name") or "aging_upload.csv").strip()
+            content_b64 = data.get("content_base64")
+            raw_csv = data.get("csv_text")
+            if content_b64:
+                file_bytes = base64.b64decode(content_b64)
+            elif raw_csv is not None:
+                file_bytes = raw_csv.encode("utf-8")
+            else:
+                st, ct, bd = _json_resp(400, {"error": "Provide content_base64 or csv_text."})
+                return st, ct, bd, extra_headers
+
+            default_cid = int(data["client_id"]) if data.get("client_id") else None
+            try:
+                result = import_aging_file(
+                    conn,
+                    file_bytes,
+                    file_name,
+                    uploaded_by=actor,
+                    actor_role=role,
+                    default_client_id=default_cid,
+                    notes=data.get("notes") or "",
+                )
+            except ValueError as exc:
+                st, ct, bd = _json_resp(400, {"error": str(exc)})
+                return st, ct, bd, extra_headers
+            st, ct, bd = _json_resp(201, result)
+            return st, ct, bd, extra_headers
+
+        # 8. Findings Management
+        if method == "GET" and path == "/api/findings":
+            cid = query.get("client_id", [""])[0]
+            where = "WHERE f.client_id = ?" if cid else ""
+            params = [int(cid)] if cid else []
+            rows = [
+                dict(r)
+                for r in conn.execute(
+                    f"""
+                    SELECT f.*, cl.client_name, cl.client_code
+                    FROM findings f
+                    JOIN clients cl ON f.client_id = cl.id
+                    {where}
+                    ORDER BY f.id DESC
+                    """,
+                    params,
+                ).fetchall()
+            ]
+            st, ct, bd = _json_resp(200, {"findings": rows})
+            return st, ct, bd, extra_headers
+
+        if method == "POST" and path == "/api/findings":
+            denied = require_perm("manage_findings")
+            if denied:
+                return denied
+            data = parse_json_body()
+            if not data.get("title") or not data.get("client_id"):
+                st, ct, bd = _json_resp(400, {"error": "client_id and title are required."})
+                return st, ct, bd, extra_headers
+            cnt = conn.execute("SELECT COUNT(*) FROM findings").fetchone()[0] + 1
+            f_code = f"FND-2026-{cnt:03d}"
+            conn.execute(
+                """
+                INSERT INTO findings (
+                    finding_code, client_id, claim_id, title, category, severity,
+                    ar_impact, owner, status, description, ai_generated, created_by
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    f_code,
+                    int(data["client_id"]),
+                    data.get("claim_id") or "",
+                    data["title"].strip(),
+                    data.get("category") or "Inventory Backlog",
+                    data.get("severity") or "High",
+                    float(data.get("ar_impact") or 0),
+                    data.get("owner") or actor,
+                    data.get("status") or "Open",
+                    data.get("description") or "",
+                    1 if data.get("ai_generated") else 0,
+                    actor,
+                ),
+            )
+            log_audit(conn, actor, role, "Findings", "FINDING_CREATED", f_code, data["title"])
+            st, ct, bd = _json_resp(201, {"finding_code": f_code})
+            return st, ct, bd, extra_headers
+
+        if method == "PATCH" and path.startswith("/api/findings/"):
+            denied = require_perm("manage_findings")
+            if denied:
+                return denied
+            fid = int(path.split("/api/findings/", 1)[1])
+            data = parse_json_body()
+            conn.execute(
+                "UPDATE findings SET status=COALESCE(?, status), owner=COALESCE(?, owner), updated_at=datetime('now') WHERE id=?",
+                (data.get("status"), data.get("owner"), fid),
+            )
+            log_audit(conn, actor, role, "Findings", "FINDING_UPDATED", f"Finding #{fid}", f"Status={data.get('status')}")
+            st, ct, bd = _json_resp(200, {"id": fid, "status": "updated"})
+            return st, ct, bd, extra_headers
+
+        # 9. RCA Management
+        if method == "GET" and path == "/api/rcas":
+            rows = [
+                dict(r)
+                for r in conn.execute(
+                    """
+                    SELECT r.*, cl.client_name, f.finding_code
+                    FROM rcas r
+                    JOIN clients cl ON r.client_id = cl.id
+                    LEFT JOIN findings f ON r.finding_id = f.id
+                    ORDER BY r.id DESC
+                    """
+                ).fetchall()
+            ]
+            st, ct, bd = _json_resp(200, {"rcas": rows})
+            return st, ct, bd, extra_headers
+
+        if method == "POST" and path == "/api/rcas":
+            denied = require_perm("manage_rcas")
+            if denied:
+                return denied
+            data = parse_json_body()
+            if not data.get("client_id") or not data.get("root_cause_category"):
+                st, ct, bd = _json_resp(400, {"error": "client_id and root_cause_category are required."})
+                return st, ct, bd, extra_headers
+            cnt = conn.execute("SELECT COUNT(*) FROM rcas").fetchone()[0] + 1
+            r_code = f"RCA-2026-{cnt:03d}"
+            conn.execute(
+                """
+                INSERT INTO rcas (
+                    rca_code, finding_id, client_id, payer, root_cause_category,
+                    why_summary, corrective_plan, preventive_control, owner, target_date, status
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    r_code,
+                    int(data["finding_id"]) if data.get("finding_id") else None,
+                    int(data["client_id"]),
+                    data.get("payer") or "UnitedHealthcare",
+                    data["root_cause_category"],
+                    data.get("why_summary") or "",
+                    data.get("corrective_plan") or "",
+                    data.get("preventive_control") or "",
+                    data.get("owner") or actor,
+                    data.get("target_date") or "2026-12-22",
+                    data.get("status") or "In Review",
+                ),
+            )
+            log_audit(conn, actor, role, "RCA Management", "RCA_CREATED", r_code, data["root_cause_category"])
+            st, ct, bd = _json_resp(201, {"rca_code": r_code})
+            return st, ct, bd, extra_headers
+
+        if method == "PATCH" and path.startswith("/api/rcas/"):
+            denied = require_perm("manage_rcas")
+            if denied:
+                return denied
+            rid = int(path.split("/api/rcas/", 1)[1])
+            data = parse_json_body()
+            conn.execute("UPDATE rcas SET status=COALESCE(?, status) WHERE id=?", (data.get("status"), rid))
+            log_audit(conn, actor, role, "RCA Management", "RCA_UPDATED", f"RCA #{rid}", f"Status={data.get('status')}")
+            st, ct, bd = _json_resp(200, {"id": rid, "status": "updated"})
+            return st, ct, bd, extra_headers
+
+        # 10. Action Tracker
+        if method == "GET" and path == "/api/actions":
+            rows = [
+                dict(r)
+                for r in conn.execute(
+                    """
+                    SELECT a.*, cl.client_name, f.finding_code
+                    FROM actions a
+                    JOIN clients cl ON a.client_id = cl.id
+                    LEFT JOIN findings f ON a.finding_id = f.id
+                    ORDER BY CASE a.status WHEN 'Open' THEN 1 WHEN 'In Progress' THEN 2 ELSE 3 END, a.due_date ASC
+                    """
+                ).fetchall()
+            ]
+            st, ct, bd = _json_resp(200, {"actions": rows})
+            return st, ct, bd, extra_headers
+
+        if method == "POST" and path == "/api/actions":
+            denied = require_perm("manage_actions")
+            if denied:
+                return denied
+            data = parse_json_body()
+            if not data.get("title") or not data.get("client_id"):
+                st, ct, bd = _json_resp(400, {"error": "client_id and title are required."})
+                return st, ct, bd, extra_headers
+            cnt = conn.execute("SELECT COUNT(*) FROM actions").fetchone()[0] + 1
+            a_code = f"ACT-2026-{cnt:03d}"
+            conn.execute(
+                """
+                INSERT INTO actions (
+                    action_code_ref, client_id, finding_id, rca_id, claim_id,
+                    title, action_type, priority, owner, due_date, status, expected_recovery, notes
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    a_code,
+                    int(data["client_id"]),
+                    int(data["finding_id"]) if data.get("finding_id") else None,
+                    int(data["rca_id"]) if data.get("rca_id") else None,
+                    data.get("claim_id") or "",
+                    data["title"].strip(),
+                    data.get("action_type") or "AR Follow-up",
+                    data.get("priority") or "High",
+                    data.get("owner") or actor,
+                    data.get("due_date") or "2026-12-15",
+                    data.get("status") or "Open",
+                    float(data.get("expected_recovery") or 0),
+                    data.get("notes") or "",
+                ),
+            )
+            log_audit(conn, actor, role, "Action Tracker", "ACTION_CREATED", a_code, data["title"])
+            st, ct, bd = _json_resp(201, {"action_code_ref": a_code})
+            return st, ct, bd, extra_headers
+
+        if method == "PATCH" and path.startswith("/api/actions/"):
+            denied = require_perm("manage_actions")
+            if denied:
+                return denied
+            aid = int(path.split("/api/actions/", 1)[1])
+            data = parse_json_body()
+            conn.execute(
+                "UPDATE actions SET status=COALESCE(?, status), owner=COALESCE(?, owner), updated_at=datetime('now') WHERE id=?",
+                (data.get("status"), data.get("owner"), aid),
+            )
+            log_audit(conn, actor, role, "Action Tracker", "ACTION_UPDATED", f"Action #{aid}", f"Status={data.get('status')}")
+            st, ct, bd = _json_resp(200, {"id": aid, "status": "updated"})
+            return st, ct, bd, extra_headers
+
+        # 11. Recovery Tracker
+        if method == "GET" and path == "/api/recoveries":
+            rows = [
+                dict(r)
+                for r in conn.execute(
+                    """
+                    SELECT r.*, cl.client_name
+                    FROM recoveries r
+                    JOIN clients cl ON r.client_id = cl.id
+                    ORDER BY r.recovery_date DESC, r.id DESC
+                    """
+                ).fetchall()
+            ]
+            tot_exp = sum(float(r["expected_amount"]) for r in rows)
+            tot_rec = sum(float(r["recovered_amount"]) for r in rows)
+            by_channel: Dict[str, float] = {}
+            for r in rows:
+                by_channel[r["recovery_channel"]] = by_channel.get(r["recovery_channel"], 0.0) + float(r["recovered_amount"])
+            st, ct, bd = _json_resp(
+                200,
+                {
+                    "recoveries": rows,
+                    "summary": {
+                        "total_expected": round(tot_exp, 2),
+                        "total_recovered": round(tot_rec, 2),
+                        "recovery_pct": round((tot_rec / tot_exp * 100.0), 1) if tot_exp > 0 else 0.0,
+                        "by_channel": [{"channel": k, "amount": round(v, 2)} for k, v in sorted(by_channel.items(), key=lambda x: x[1], reverse=True)],
+                    },
+                },
+            )
+            return st, ct, bd, extra_headers
+
+        if method == "POST" and path == "/api/recoveries":
+            denied = require_perm("manage_recoveries")
+            if denied:
+                return denied
+            data = parse_json_body()
+            if not data.get("client_id") or not data.get("recovered_amount"):
+                st, ct, bd = _json_resp(400, {"error": "client_id and recovered_amount are required."})
+                return st, ct, bd, extra_headers
+            cnt = conn.execute("SELECT COUNT(*) FROM recoveries").fetchone()[0] + 1
+            rec_code = f"REC-2026-{cnt:03d}"
+            conn.execute(
+                """
+                INSERT INTO recoveries (
+                    recovery_code, client_id, claim_id, payer, collector,
+                    recovery_date, expected_amount, recovered_amount, recovery_channel, notes
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    rec_code,
+                    int(data["client_id"]),
+                    data.get("claim_id") or "",
+                    data.get("payer") or "UnitedHealthcare",
+                    data.get("collector") or actor,
+                    data.get("recovery_date") or "2026-12-08",
+                    float(data.get("expected_amount") or data["recovered_amount"]),
+                    float(data["recovered_amount"]),
+                    data.get("recovery_channel") or "Payer Appeal Won",
+                    data.get("notes") or "",
+                ),
+            )
+            log_audit(conn, actor, role, "Recovery Tracker", "RECOVERY_POSTED", rec_code, f"Recovered=${float(data['recovered_amount']):,.2f}")
+            st, ct, bd = _json_resp(201, {"recovery_code": rec_code})
+            return st, ct, bd, extra_headers
+
+        # 12. Email Escalation Repository
+        if method == "GET" and path == "/api/escalations":
+            rows = [
+                dict(r)
+                for r in conn.execute(
+                    """
+                    SELECT e.*, cl.client_name
+                    FROM escalations e
+                    JOIN clients cl ON e.client_id = cl.id
+                    ORDER BY e.id DESC
+                    """
+                ).fetchall()
+            ]
+            st, ct, bd = _json_resp(200, {"escalations": rows})
+            return st, ct, bd, extra_headers
+
+        if method == "POST" and path == "/api/escalations":
+            denied = require_perm("send_escalations")
+            if denied:
+                return denied
+            data = parse_json_body()
+            if not data.get("client_id") or not data.get("subject"):
+                st, ct, bd = _json_resp(400, {"error": "client_id and subject are required."})
+                return st, ct, bd, extra_headers
+            cnt = conn.execute("SELECT COUNT(*) FROM escalations").fetchone()[0] + 1
+            e_code = f"ESC-2026-{cnt:03d}"
+            conn.execute(
+                """
+                INSERT INTO escalations (
+                    escalation_code, client_id, claim_id, payer, recipient_email,
+                    recipient_role, subject, email_body, escalation_level, ar_at_risk, status, sla_due_date, sent_by
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    e_code,
+                    int(data["client_id"]),
+                    data.get("claim_id") or "",
+                    data.get("payer") or "UnitedHealthcare",
+                    data.get("recipient_email") or "escalations@payer-relations.example",
+                    data.get("recipient_role") or "Payer Relations Lead",
+                    data["subject"].strip(),
+                    data.get("email_body") or "",
+                    data.get("escalation_level") or "Level 2 - Payer JOC",
+                    float(data.get("ar_at_risk") or 0),
+                    data.get("status") or "Sent",
+                    data.get("sla_due_date") or "2026-12-13",
+                    actor,
+                ),
+            )
+            log_audit(conn, actor, role, "Email Escalations", "ESCALATION_SENT", e_code, data["subject"])
+            st, ct, bd = _json_resp(201, {"escalation_code": e_code})
+            return st, ct, bd, extra_headers
+
+        if method == "PATCH" and path.startswith("/api/escalations/"):
+            denied = require_perm("send_escalations")
+            if denied:
+                return denied
+            eid = int(path.split("/api/escalations/", 1)[1])
+            data = parse_json_body()
+            conn.execute("UPDATE escalations SET status=COALESCE(?, status) WHERE id=?", (data.get("status"), eid))
+            log_audit(conn, actor, role, "Email Escalations", "ESCALATION_UPDATED", f"Escalation #{eid}", f"Status={data.get('status')}")
+            st, ct, bd = _json_resp(200, {"id": eid, "status": "updated"})
+            return st, ct, bd, extra_headers
+
+        # 13. AI Endpoints
+        if method in ("GET", "POST") and path == "/api/ai/recommendations":
+            filters = extract_filters(query)
+            if method == "POST" and body_bytes:
+                filters.update(parse_json_body())
+            st, ct, bd = _json_resp(200, generate_ai_recommendations(conn, filters))
+            return st, ct, bd, extra_headers
+
+        if method == "POST" and path == "/api/ai/draft-escalation":
+            data = parse_json_body()
+            draft = draft_ai_escalation_email(
+                client_name=data.get("client_name") or "Selected Client",
+                payer=data.get("payer") or "UnitedHealthcare",
+                claim_id=data.get("claim_id") or "",
+                balance=float(data.get("balance") or 10000.0),
+                status_code=data.get("status_code") or "CO-50 Med Necessity",
+                tfl_days=int(data.get("tfl_days") or 14),
+                nearing_tfl=bool(data.get("nearing_tfl", True)),
+                exceeding_tfl=bool(data.get("exceeding_tfl", False)),
+            )
+            st, ct, bd = _json_resp(200, draft)
+            return st, ct, bd, extra_headers
+
+        if method == "POST" and path == "/api/ai/query":
+            data = parse_json_body()
+            filters = data.get("filters") or {}
+            ans = answer_ai_query(conn, data.get("question") or "", filters)
+            st, ct, bd = _json_resp(200, ans)
+            return st, ct, bd, extra_headers
+
+        # 14. Audit Logs
+        if method == "GET" and path == "/api/audit-logs":
+            denied = require_perm("view_audit")
+            if denied:
+                return denied
+            rows = [dict(r) for r in conn.execute("SELECT * FROM audit_logs ORDER BY id DESC LIMIT 120").fetchall()]
+            st, ct, bd = _json_resp(200, {"logs": rows})
+            return st, ct, bd, extra_headers
+
+        # 15. Exports (Excel XLSX, CSV, Printable PDF Report)
+        if method == "GET" and path in ("/api/export/xlsx", "/api/export/csv", "/api/export/pdf-report"):
+            denied = require_perm("export_reports")
+            if denied:
+                return denied
+            filters = extract_filters(query)
+            where_sql, params = build_claim_where(filters)
+            rows = [
+                dict(r)
+                for r in conn.execute(
+                    f"""
+                    SELECT c.*, cl.client_name, cl.client_code
+                    FROM claims c
+                    JOIN clients cl ON c.client_id = cl.id
+                    WHERE {where_sql}
+                    ORDER BY c.aging_days DESC, c.claim_balance DESC
+                    LIMIT 2500
+                    """,
+                    params,
+                ).fetchall()
+            ]
+            headers_row = [
+                "Claim ID", "Client", "Payer", "Provider", "Location", "DOS",
+                "Claim Balance", "Aging Days", "Aging Bucket", "Worked By",
+                "Priority", "Inventory Status", "Action Code", "Status Code",
+                "Nearing TFL", "Exceeding TFL", "AI Score", "AI Next Action",
+            ]
+            data_rows = []
+            for r in rows:
+                sc = score_claim(r)
+                data_rows.append(
+                    [
+                        r["claim_id"], r["client_name"], r["payer"], r["provider"], r["location"], r["dos"],
+                        r["claim_balance"], r["aging_days"], r["aging_bucket"], r["worked_by"] or "Unassigned",
+                        r["priority"], r["inventory_status"], r["action_code"], r["status_code"],
+                        "Yes" if r["nearing_tfl"] else "No", "Yes" if r["exceeding_tfl"] else "No",
+                        sc["ai_score"], sc["ai_action_code"],
+                    ]
+                )
+
+            if path == "/api/export/csv":
+                csv_bytes = build_csv_bytes(headers_row, data_rows)
+                extra_headers["Content-Disposition"] = 'attachment; filename="Control_Tower_Aging_Export.csv"'
+                log_audit(conn, actor, role, "Exports", "EXPORT_CSV", f"{len(data_rows)} claims", "Exported filtered claims CSV")
+                return 200, "text/csv; charset=utf-8", csv_bytes, extra_headers
+
+            if path == "/api/export/xlsx":
+                ai_recs = generate_ai_recommendations(conn, filters)
+                client_headers = ["Client Code", "Client Name", "Total AR", "90+ AR", "90+ %", "Gap to 5% Target"]
+                client_rows = [
+                    [c["client_code"], c["client_name"], round(c["total_ar"], 2), round(c["ar_90_plus"], 2), c["pct_90_plus"], c["gap_to_target"]]
+                    for c in ai_recs["clients_above_target"]
+                ]
+                ai_headers = ["Insight ID", "Category", "Severity", "Title", "Impact ($)", "Recommended Action"]
+                ai_rows = [
+                    [i["id"], i["category"], i["severity"], i["title"], i["impact_amount"], i["recommended_action"]]
+                    for i in ai_recs["insights"]
+                ]
+                xlsx_bytes = build_xlsx_bytes(
+                    [
+                        {"name": "Aging Inventory", "headers": headers_row, "rows": data_rows},
+                        {"name": "Clients Above 5 Pct", "headers": client_headers, "rows": client_rows},
+                        {"name": "AI Recommendations", "headers": ai_headers, "rows": ai_rows},
+                    ]
+                )
+                extra_headers["Content-Disposition"] = 'attachment; filename="iMagnum_90Plus_Control_Tower.xlsx"'
+                log_audit(conn, actor, role, "Exports", "EXPORT_XLSX", f"{len(data_rows)} claims", "Exported multi-sheet Excel workbook")
+                return (
+                    200,
+                    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    xlsx_bytes,
+                    extra_headers,
+                )
+
+            # PDF Printable Report
+            summary = compute_kpis_and_breakdowns(conn, filters)
+            ai_recs = generate_ai_recommendations(conn, filters)
+            html_str = build_printable_report_html(
+                summary["kpis"],
+                ai_recs["portfolio_summary"],
+                ai_recs["clients_above_target"],
+                ai_recs["top_claim_recommendations"],
+            )
+            log_audit(conn, actor, role, "Exports", "EXPORT_PDF_REPORT", "Executive Report", "Generated printable PDF Executive Report")
+            return 200, "text/html; charset=utf-8", html_str.encode("utf-8"), extra_headers
+
+    st, ct, bd = _json_resp(404, {"error": f"Unknown API endpoint: {method} {path}"})
+    return st, ct, bd, extra_headers

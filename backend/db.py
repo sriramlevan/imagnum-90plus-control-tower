@@ -1,0 +1,862 @@
+"""Database layer and deterministic enterprise seed for iMagnum 90+ AR Control Tower."""
+
+from __future__ import annotations
+
+import os
+import random
+import sqlite3
+from contextlib import contextmanager
+from datetime import date, datetime, timedelta
+from pathlib import Path
+from typing import Any, Dict, Iterator, List, Optional, Tuple
+
+DEFAULT_DB_PATH = Path(__file__).resolve().parent.parent / "data" / "control_tower.db"
+
+AGING_BUCKETS = ["0-30", "31-60", "61-90", "91-120", "121-180", "180+"]
+BUCKETS_90_PLUS = ("91-120", "121-180", "180+")
+
+ROLES = [
+    "Administrator",
+    "Operations Manager",
+    "Supervisor",
+    "AR Analyst",
+    "Leadership",
+]
+
+PAYERS = [
+    "UnitedHealthcare",
+    "BlueCross BlueShield",
+    "Aetna",
+    "Medicare Part B",
+    "Cigna",
+    "Humana",
+    "Medicaid",
+    "Tricare",
+    "Molina Healthcare",
+    "Centene",
+]
+
+STATUS_CODES = [
+    "CO-50 Med Necessity",
+    "CO-16 Missing Info",
+    "CO-197 Pre-Auth",
+    "CO-29 Time Limit",
+    "PR-1 Deductible",
+    "OA-23 Prior Payer",
+    "CO-97 Bundled Service",
+    "PEND-REVIEW",
+    "NO-RESPONSE",
+    "CLEAN-IN-PROCESS",
+]
+
+ACTION_CODES = [
+    "REBILL",
+    "APPEAL_L1",
+    "AUTH_RETRO",
+    "PAYER_CALL",
+    "ESC_PAYER",
+    "CLIENT_INFO",
+    "EOB_VERIFY",
+    "WRITE_OFF_REV",
+    "CODING_AUDIT",
+]
+
+INVENTORY_STATUSES = [
+    "No Touch",
+    "In Progress",
+    "Pending Payer",
+    "Escalated",
+    "Appeal Filed",
+    "Resolved",
+]
+
+
+def get_db_path() -> Path:
+    env_path = os.environ.get("CONTROL_TOWER_DB")
+    return Path(env_path) if env_path else DEFAULT_DB_PATH
+
+
+@contextmanager
+def get_conn(db_path: Optional[Path] = None) -> Iterator[sqlite3.Connection]:
+    path = db_path or get_db_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(path), check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")
+    conn.execute("PRAGMA journal_mode = WAL")
+    try:
+        yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def bucket_from_days(aging_days: int) -> str:
+    if aging_days <= 30:
+        return "0-30"
+    if aging_days <= 60:
+        return "31-60"
+    if aging_days <= 90:
+        return "61-90"
+    if aging_days <= 120:
+        return "91-120"
+    if aging_days <= 180:
+        return "121-180"
+    return "180+"
+
+
+def init_schema(conn: sqlite3.Connection) -> None:
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS clients (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            client_code TEXT NOT NULL UNIQUE,
+            client_name TEXT NOT NULL,
+            specialty TEXT NOT NULL,
+            region TEXT NOT NULL,
+            ops_manager TEXT NOT NULL,
+            supervisor TEXT NOT NULL,
+            target_90_pct REAL NOT NULL DEFAULT 5.0,
+            high_dollar_threshold REAL NOT NULL DEFAULT 5000.0,
+            tfl_warning_days INTEGER NOT NULL DEFAULT 30,
+            status TEXT NOT NULL DEFAULT 'Active',
+            created_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+
+        CREATE TABLE IF NOT EXISTS users (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            username TEXT NOT NULL UNIQUE,
+            full_name TEXT NOT NULL,
+            email TEXT NOT NULL UNIQUE,
+            role TEXT NOT NULL,
+            assigned_clients TEXT NOT NULL DEFAULT 'ALL',
+            is_active INTEGER NOT NULL DEFAULT 1,
+            created_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+
+        CREATE TABLE IF NOT EXISTS aging_uploads (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            batch_code TEXT NOT NULL UNIQUE,
+            file_name TEXT NOT NULL,
+            client_id INTEGER REFERENCES clients(id),
+            uploaded_by TEXT NOT NULL,
+            total_rows INTEGER NOT NULL DEFAULT 0,
+            inserted_rows INTEGER NOT NULL DEFAULT 0,
+            updated_rows INTEGER NOT NULL DEFAULT 0,
+            rejected_rows INTEGER NOT NULL DEFAULT 0,
+            total_ar_amount REAL NOT NULL DEFAULT 0,
+            ar_90_plus_amount REAL NOT NULL DEFAULT 0,
+            status TEXT NOT NULL DEFAULT 'Completed',
+            notes TEXT DEFAULT '',
+            uploaded_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+
+        CREATE TABLE IF NOT EXISTS claims (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            claim_id TEXT NOT NULL UNIQUE,
+            client_id INTEGER NOT NULL REFERENCES clients(id),
+            payer TEXT NOT NULL,
+            provider TEXT NOT NULL,
+            location TEXT NOT NULL,
+            dos TEXT NOT NULL,
+            billed_amount REAL NOT NULL,
+            claim_balance REAL NOT NULL,
+            aging_days INTEGER NOT NULL,
+            aging_bucket TEXT NOT NULL,
+            worked_by TEXT NOT NULL DEFAULT '',
+            last_touch_date TEXT DEFAULT '',
+            priority TEXT NOT NULL DEFAULT 'Medium',
+            inventory_status TEXT NOT NULL DEFAULT 'No Touch',
+            action_code TEXT NOT NULL DEFAULT '',
+            status_code TEXT NOT NULL DEFAULT '',
+            nearing_tfl INTEGER NOT NULL DEFAULT 0,
+            exceeding_tfl INTEGER NOT NULL DEFAULT 0,
+            tfl_days_remaining INTEGER NOT NULL DEFAULT 90,
+            upload_batch_id INTEGER REFERENCES aging_uploads(id),
+            created_at TEXT NOT NULL DEFAULT (datetime('now')),
+            updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_claims_client ON claims(client_id);
+        CREATE INDEX IF NOT EXISTS idx_claims_bucket ON claims(aging_bucket);
+        CREATE INDEX IF NOT EXISTS idx_claims_payer ON claims(payer);
+        CREATE INDEX IF NOT EXISTS idx_claims_status ON claims(inventory_status);
+        CREATE INDEX IF NOT EXISTS idx_claims_tfl ON claims(nearing_tfl, exceeding_tfl);
+
+        CREATE TABLE IF NOT EXISTS findings (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            finding_code TEXT NOT NULL UNIQUE,
+            client_id INTEGER NOT NULL REFERENCES clients(id),
+            claim_id TEXT DEFAULT '',
+            title TEXT NOT NULL,
+            category TEXT NOT NULL,
+            severity TEXT NOT NULL,
+            ar_impact REAL NOT NULL DEFAULT 0,
+            owner TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'Open',
+            description TEXT DEFAULT '',
+            ai_generated INTEGER NOT NULL DEFAULT 0,
+            created_by TEXT NOT NULL,
+            created_at TEXT NOT NULL DEFAULT (datetime('now')),
+            updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+
+        CREATE TABLE IF NOT EXISTS rcas (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            rca_code TEXT NOT NULL UNIQUE,
+            finding_id INTEGER REFERENCES findings(id),
+            client_id INTEGER NOT NULL REFERENCES clients(id),
+            payer TEXT NOT NULL,
+            root_cause_category TEXT NOT NULL,
+            why_summary TEXT NOT NULL,
+            corrective_plan TEXT NOT NULL,
+            preventive_control TEXT DEFAULT '',
+            owner TEXT NOT NULL,
+            target_date TEXT DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'In Review',
+            created_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+
+        CREATE TABLE IF NOT EXISTS actions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            action_code_ref TEXT NOT NULL UNIQUE,
+            client_id INTEGER NOT NULL REFERENCES clients(id),
+            finding_id INTEGER REFERENCES findings(id),
+            rca_id INTEGER REFERENCES rcas(id),
+            claim_id TEXT DEFAULT '',
+            title TEXT NOT NULL,
+            action_type TEXT NOT NULL,
+            priority TEXT NOT NULL,
+            owner TEXT NOT NULL,
+            due_date TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'Open',
+            expected_recovery REAL NOT NULL DEFAULT 0,
+            notes TEXT DEFAULT '',
+            created_at TEXT NOT NULL DEFAULT (datetime('now')),
+            updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+
+        CREATE TABLE IF NOT EXISTS recoveries (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            recovery_code TEXT NOT NULL UNIQUE,
+            client_id INTEGER NOT NULL REFERENCES clients(id),
+            claim_id TEXT DEFAULT '',
+            payer TEXT NOT NULL,
+            collector TEXT NOT NULL,
+            recovery_date TEXT NOT NULL,
+            expected_amount REAL NOT NULL,
+            recovered_amount REAL NOT NULL,
+            recovery_channel TEXT NOT NULL,
+            notes TEXT DEFAULT '',
+            created_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+
+        CREATE TABLE IF NOT EXISTS escalations (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            escalation_code TEXT NOT NULL UNIQUE,
+            client_id INTEGER NOT NULL REFERENCES clients(id),
+            claim_id TEXT DEFAULT '',
+            payer TEXT NOT NULL,
+            recipient_email TEXT NOT NULL,
+            recipient_role TEXT NOT NULL,
+            subject TEXT NOT NULL,
+            email_body TEXT NOT NULL,
+            escalation_level TEXT NOT NULL,
+            ar_at_risk REAL NOT NULL DEFAULT 0,
+            status TEXT NOT NULL DEFAULT 'Sent',
+            sla_due_date TEXT DEFAULT '',
+            sent_by TEXT NOT NULL,
+            sent_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+
+        CREATE TABLE IF NOT EXISTS monthly_trends (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            month_label TEXT NOT NULL,
+            client_id INTEGER REFERENCES clients(id),
+            total_ar REAL NOT NULL,
+            ar_90_plus REAL NOT NULL,
+            pct_90_plus REAL NOT NULL,
+            recovered_amount REAL NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS audit_logs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            actor_name TEXT NOT NULL,
+            actor_role TEXT NOT NULL,
+            module TEXT NOT NULL,
+            action TEXT NOT NULL,
+            entity_ref TEXT DEFAULT '',
+            details TEXT DEFAULT '',
+            created_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+        """
+    )
+
+
+def log_audit(
+    conn: sqlite3.Connection,
+    actor_name: str,
+    actor_role: str,
+    module: str,
+    action: str,
+    entity_ref: str = "",
+    details: str = "",
+) -> None:
+    conn.execute(
+        """
+        INSERT INTO audit_logs (actor_name, actor_role, module, action, entity_ref, details)
+        VALUES (?, ?, ?, ?, ?, ?)
+        """,
+        (actor_name, actor_role, module, action, entity_ref, details),
+    )
+
+
+def seed_database(conn: sqlite3.Connection) -> None:
+    count = conn.execute("SELECT COUNT(*) FROM clients").fetchone()[0]
+    if count > 0:
+        return
+
+    rng = random.Random(9050)
+    today = date(2026, 12, 8)
+
+    # 1. Seed Users (all 5 BRD roles)
+    users = [
+        ("admin.sriram", "Sriram Levan", "sriram.levan@imagnumhealth.com", "Administrator", "ALL"),
+        ("ops.maya", "Maya Patel", "maya.patel@imagnumhealth.com", "Operations Manager", "ALL"),
+        ("sup.derek", "Derek Vance", "derek.vance@imagnumhealth.com", "Supervisor", "ALL"),
+        ("ar.priya", "Priya Nair", "priya.nair@imagnumhealth.com", "AR Analyst", "ALL"),
+        ("exec.robert", "Robert Sterling", "robert.sterling@imagnumhealth.com", "Leadership", "ALL"),
+    ]
+    conn.executemany(
+        "INSERT INTO users (username, full_name, email, role, assigned_clients) VALUES (?, ?, ?, ?, ?)",
+        users,
+    )
+
+    # 2. Seed 105 Clients (enterprise 100+ client support)
+    specialties = [
+        "Orthopedics",
+        "Cardiology",
+        "Oncology",
+        "Multi-Specialty",
+        "Radiology",
+        "Ambulatory Surgery",
+        "Gastroenterology",
+        "Urgent Care",
+        "Nephrology",
+        "Behavioral Health",
+    ]
+    regions = ["Southwest", "Northeast", "Midwest", "Southeast", "West Coast"]
+    ops_managers = ["Maya Patel", "Carlos Mendez", "Hannah Brooks", "Vikram Rao"]
+    supervisors = ["Derek Vance", "Nisha Kapoor", "Trevor Hayes", "Elena Gomez", "Jordan Cole"]
+
+    flagship_names = [
+        "Apex Orthopedic & Spine Institute",
+        "Heartland Cardiovascular Partners",
+        "Summit Oncology & Infusion Network",
+        "MetroHealth Multi-Specialty Group",
+        "Pacific Coast Diagnostic Radiology",
+        "LoneStar Ambulatory Surgery Center",
+        "Beacon Gastroenterology Associates",
+        "ClearView Urgent Care Alliance",
+        "RenalCare Nephrology Specialists",
+        "Harborview Behavioral Health Clinic",
+        "Pinnacle Surgical & Trauma Group",
+        "Vanguard Regional Medical Associates",
+        "Crestline Women's Health Partners",
+        "Meridian Neurology & Pain Center",
+        "SilverOak Pulmonary & Sleep Clinic",
+    ]
+
+    prefixes = [
+        "Cedar", "Oakridge", "Valley", "Horizon", "Lakeside", "Riverbend", "Sierra",
+        "Keystone", "Prairie", "Liberty", "Atlantic", "Cascade", "Redwood", "BlueRidge",
+        "Sunbelt", "Founders", "Cornerstone", "Unity", "Trinity", "MidState",
+        "Bayside", "Highland", "Heritage", "Crossroads", "Evergreen", "NorthStar",
+        "Bayshore", "Oakwood", "Ridgeview", "Westfield",
+    ]
+    suffixes = [
+        "Medical Group", "Health Partners", "Care Network", "Specialty Clinic",
+        "Physicians Alliance", "Surgery Center", "Diagnostics",
+    ]
+
+    client_rows = []
+    for idx in range(1, 106):
+        code = f"CLT-{idx:03d}"
+        if idx <= len(flagship_names):
+            name = flagship_names[idx - 1]
+        else:
+            p = prefixes[(idx - 1) % len(prefixes)]
+            s = suffixes[((idx - 1) // len(prefixes)) % len(suffixes)]
+            sp = specialties[(idx - 1) % len(specialties)]
+            name = f"{p} {sp.split()[0]} {s}"
+        specialty = specialties[(idx - 1) % len(specialties)]
+        region = regions[(idx - 1) % len(regions)]
+        ops_mgr = ops_managers[(idx - 1) % len(ops_managers)]
+        sup = supervisors[(idx - 1) % len(supervisors)]
+        high_dollar = 5000.0 if idx % 3 != 0 else 7500.0
+        status = "Active" if idx <= 102 else "Onboarding"
+        client_rows.append(
+            (code, name, specialty, region, ops_mgr, sup, 5.0, high_dollar, 30, status)
+        )
+
+    conn.executemany(
+        """
+        INSERT INTO clients (
+            client_code, client_name, specialty, region, ops_manager, supervisor,
+            target_90_pct, high_dollar_threshold, tfl_warning_days, status
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        client_rows,
+    )
+
+    client_ids = [r[0] for r in conn.execute("SELECT id FROM clients ORDER BY id").fetchall()]
+
+    # Seed initial aging upload batches
+    batches = [
+        ("BATCH-20261201-01", "December_Enterprise_Master_Aging.xlsx", None, "Maya Patel", 860, 860, 0, 0, 0.0, 0.0, "Completed", "Initial monthly enterprise snapshot"),
+        ("BATCH-20261205-02", "Apex_Ortho_Weekly_Aging.csv", client_ids[0], "Priya Nair", 42, 42, 0, 0, 0.0, 0.0, "Completed", "Weekly high-dollar ortho refresh"),
+        ("BATCH-20261207-03", "Summit_Oncology_TFL_Audit.csv", client_ids[2], "Derek Vance", 36, 36, 0, 0, 0.0, 0.0, "Completed", "Pre-TFL targeted upload"),
+    ]
+    conn.executemany(
+        """
+        INSERT INTO aging_uploads (
+            batch_code, file_name, client_id, uploaded_by, total_rows,
+            inserted_rows, updated_rows, rejected_rows, total_ar_amount, ar_90_plus_amount, status, notes
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        batches,
+    )
+    batch_ids = [r[0] for r in conn.execute("SELECT id FROM aging_uploads ORDER BY id").fetchall()]
+
+    # 3. Seed Claims across all 105 clients
+    # Assign each client a risk profile so we get a realistic mix:
+    # ~35% compliant (<=5%), ~35% watch (5-8%), ~30% critical (>8%)
+    providers = [
+        "Dr. Elena Vance", "Dr. Marcus Thorne", "Dr. Aisha Rahman",
+        "Dr. Kevin O'Connor", "Dr. Sofia Morales", "Dr. Daniel Kim",
+        "Dr. Rachel Foster", "Dr. Sanjay Gupta",
+    ]
+    locations = [
+        "Main Campus Clinic", "North Surgical Pavilion", "Downtown Outpatient",
+        "Westside Imaging Center", "South Regional Campus",
+    ]
+    collectors = [
+        "Priya Nair", "Liam Carter", "Sofia Alvarez", "Noah Jenkins",
+        "Ananya Sharma", "Ethan Brooks", "Chloe Bennett", "Marcus Wright",
+    ]
+
+    claims_to_insert: List[Tuple[Any, ...]] = []
+    claim_seq = 10001
+    client_totals: Dict[int, Tuple[float, float]] = {}
+
+    for idx, cid in enumerate(client_ids):
+        # Flagship clients get 28-36 claims; others get 8-12 claims
+        num_claims = rng.randint(28, 36) if idx < 15 else rng.randint(8, 12)
+        profile_mod = idx % 10
+        if profile_mod in (0, 5):  # Critical > 7.5%
+            prob_90_plus = 0.13
+        elif profile_mod in (1, 3, 6, 8):  # Watch 5.1% - 7.4%
+            prob_90_plus = 0.08
+        else:  # Compliant <= 5%
+            prob_90_plus = 0.035
+
+        tot_ar = 0.0
+        ar_90 = 0.0
+
+        for c_i in range(num_claims):
+            claim_id = f"CLM-26-{claim_seq}"
+            claim_seq += 1
+            payer = PAYERS[(idx + c_i + rng.randint(0, 3)) % len(PAYERS)]
+            provider = providers[(idx + c_i) % len(providers)]
+            location = locations[(idx + c_i) % len(locations)]
+
+            is_90_plus = rng.random() < prob_90_plus
+            if is_90_plus:
+                r_bucket = rng.random()
+                if r_bucket < 0.52:
+                    aging_days = rng.randint(91, 120)
+                elif r_bucket < 0.84:
+                    aging_days = rng.randint(121, 180)
+                else:
+                    aging_days = rng.randint(181, 295)
+            else:
+                r_cur = rng.random()
+                if r_cur < 0.58:
+                    aging_days = rng.randint(4, 30)
+                elif r_cur < 0.84:
+                    aging_days = rng.randint(31, 60)
+                else:
+                    aging_days = rng.randint(61, 90)
+
+            bucket = bucket_from_days(aging_days)
+            dos = (today - timedelta(days=aging_days)).isoformat()
+
+            # Balanced dollar distribution so enterprise 90+ AR % lands around ~7.1% (and top 25 AI blitz drives toward <5%)
+            if is_90_plus and rng.random() < 0.14:
+                balance = round(rng.uniform(5200, 18500), 2)
+            elif not is_90_plus and rng.random() < 0.22:
+                balance = round(rng.uniform(5500, 26500), 2)
+            else:
+                balance = round(rng.uniform(950, 4800), 2)
+            billed = round(balance * rng.uniform(1.15, 1.85), 2)
+
+            # TFL logic (payer TFL typically 90, 120, 180, or 365 days; create clear Nearing & Exceeding TFL)
+            exceeding_tfl = 0
+            nearing_tfl = 0
+            if aging_days >= 180 and rng.random() < 0.45:
+                exceeding_tfl = 1
+                tfl_days_remaining = -rng.randint(1, 35)
+            elif aging_days >= 91 and rng.random() < 0.38:
+                nearing_tfl = 1
+                tfl_days_remaining = rng.randint(2, 28)
+            elif aging_days >= 65 and rng.random() < 0.14:
+                nearing_tfl = 1
+                tfl_days_remaining = rng.randint(8, 29)
+            else:
+                tfl_days_remaining = rng.randint(35, 190)
+
+            # Worked By & Inventory Status (No Touch vs In Progress vs Escalated vs Appeal Filed)
+            if is_90_plus and rng.random() < 0.30:
+                worked_by = ""
+                last_touch = ""
+                inv_status = "No Touch"
+            elif not is_90_plus and rng.random() < 0.15:
+                worked_by = ""
+                last_touch = ""
+                inv_status = "No Touch"
+            else:
+                worked_by = collectors[(idx + c_i) % len(collectors)]
+                last_touch = (today - timedelta(days=rng.randint(1, 22))).isoformat()
+                if exceeding_tfl or (nearing_tfl and balance >= 5000):
+                    inv_status = rng.choice(["Escalated", "Appeal Filed", "In Progress"])
+                elif is_90_plus:
+                    inv_status = rng.choice(["In Progress", "Pending Payer", "Appeal Filed", "Escalated"])
+                else:
+                    inv_status = rng.choice(["In Progress", "Pending Payer", "Resolved"])
+
+            if exceeding_tfl or (balance >= 10000 and is_90_plus) or (nearing_tfl and is_90_plus):
+                priority = "Critical"
+            elif is_90_plus or balance >= 5000:
+                priority = "High"
+            elif aging_days > 45:
+                priority = "Medium"
+            else:
+                priority = "Low"
+
+            if is_90_plus:
+                status_code = rng.choice(STATUS_CODES[:-1])
+                action_code = rng.choice(ACTION_CODES)
+            else:
+                status_code = rng.choice(["CLEAN-IN-PROCESS", "PEND-REVIEW", "PR-1 Deductible", "CO-16 Missing Info"])
+                action_code = rng.choice(["PAYER_CALL", "EOB_VERIFY", "REBILL", "CLIENT_INFO"])
+
+            batch_id = batch_ids[1] if idx == 0 else (batch_ids[2] if idx == 2 else batch_ids[0])
+            claims_to_insert.append(
+                (
+                    claim_id, cid, payer, provider, location, dos, billed, balance,
+                    aging_days, bucket, worked_by, last_touch, priority, inv_status,
+                    action_code, status_code, nearing_tfl, exceeding_tfl, tfl_days_remaining, batch_id
+                )
+            )
+            tot_ar += balance
+            if aging_days > 90:
+                ar_90 += balance
+        client_totals[cid] = (round(tot_ar, 2), round(ar_90, 2))
+
+    conn.executemany(
+        """
+        INSERT INTO claims (
+            claim_id, client_id, payer, provider, location, dos, billed_amount, claim_balance,
+            aging_days, aging_bucket, worked_by, last_touch_date, priority, inventory_status,
+            action_code, status_code, nearing_tfl, exceeding_tfl, tfl_days_remaining, upload_batch_id
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        claims_to_insert,
+    )
+
+    # Update batch 1 summary
+    total_ent_ar = sum(v[0] for v in client_totals.values())
+    total_ent_90 = sum(v[1] for v in client_totals.values())
+    conn.execute(
+        "UPDATE aging_uploads SET total_rows=?, inserted_rows=?, total_ar_amount=?, ar_90_plus_amount=? WHERE id=?",
+        (len(claims_to_insert), len(claims_to_insert), round(total_ent_ar, 2), round(total_ent_90, 2), batch_ids[0]),
+    )
+
+    # 4. Seed Findings (18 realistic RCM findings)
+    finding_templates = [
+        ("Surge in CO-197 Pre-Auth Denials on Surgical Implants", "Authorization", "Critical", 142500.0, "Open"),
+        ("Unworked High-Dollar Oncology Infusion Backlog (>120 Days)", "Inventory Backlog", "Critical", 198400.0, "In Progress"),
+        ("UnitedHealthcare Portal Batch Rejection Without Clearinghouse Alert", "Payer EDI", "High", 94200.0, "Open"),
+        ("Missing Referring NPI on Diagnostic Radiology Claims (CO-16)", "Front-End Coding", "High", 67800.0, "Open"),
+        ("Nearing Timely Filing Cluster on Aetna Out-of-Network Claims", "Timely Filing", "Critical", 118900.0, "Escalated"),
+        ("Duplicate Bundling Edits (CO-97) on Pain Management Procedures", "Coding / Modifiers", "Medium", 48200.0, "In Progress"),
+        ("Medicaid Secondary EOB Crossover Delay Exceeding 90 Days", "COB / Secondary", "High", 73400.0, "Open"),
+        ("Unassigned No-Touch Inventory Spike After Clinic Onboarding", "Staffing / Routing", "High", 85600.0, "Open"),
+        ("Cigna Medical Necessity Documentation Hold (CO-50)", "Clinical Appeal", "Critical", 112000.0, "In Progress"),
+        ("Humana Medicare Advantage Capitation Misrouting", "Payer Enrollment", "Medium", 41900.0, "Resolved"),
+        ("Zero-Touch High Dollar Claims Over $15K Lacking Supervisor Review", "SLA Governance", "Critical", 164000.0, "Open"),
+        ("BCBS Retro-Auth Window Missed on Urgent Outpatient Procedures", "Timely Filing", "High", 59300.0, "Open"),
+    ]
+    finding_ids = []
+    for i, (title, cat, sev, impact, status) in enumerate(finding_templates, start=1):
+        cid = client_ids[(i * 3 - 3) % 15]
+        sample_claim = conn.execute(
+            "SELECT claim_id FROM claims WHERE client_id=? AND aging_days > 90 LIMIT 1", (cid,)
+        ).fetchone()
+        clm_ref = sample_claim[0] if sample_claim else ""
+        owner = collectors[i % len(collectors)]
+        f_code = f"FND-2026-{i:03d}"
+        conn.execute(
+            """
+            INSERT INTO findings (
+                finding_code, client_id, claim_id, title, category, severity,
+                ar_impact, owner, status, description, ai_generated, created_by
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                f_code, cid, clm_ref, title, cat, sev, impact, owner, status,
+                f"Identified during Control Tower 90+ AR audit affecting ${impact:,.0f} across aged inventory.",
+                1 if i % 3 == 0 else 0,
+                "Maya Patel",
+            ),
+        )
+        finding_ids.append(conn.execute("SELECT last_insert_rowid()").fetchone()[0])
+
+    # 5. Seed RCAs (10 structured Root Cause Analyses)
+    rca_data = [
+        (finding_ids[0], client_ids[0], "UnitedHealthcare", "Prior Auth Workflow Gap",
+         "1) Surgical schedulers bypassed auth check for add-on hardware codes. 2) Clearinghouse scrub lacked CPT-level auth rule.",
+         "Deploy mandatory pre-bill CPT auth validation rule and retro-auth escalation desk within 48h.",
+         "Automated EHR-to-Clearinghouse auth verification gate", "Derek Vance", "Approved"),
+        (finding_ids[2], client_ids[6], "UnitedHealthcare", "EDI Clearinghouse Rejections",
+         "1) 837P batch ACK 277CA warnings were not routed to AR queue. 2) Claims aged silently in No-Touch status.",
+         "Configure daily 277CA rejection auto-ingestion into Control Tower No-Touch workqueue.",
+         "Daily automated EDI reconciliation check", "Maya Patel", "Implemented"),
+        (finding_ids[3], client_ids[9], "BlueCross BlueShield", "Demographic / Ordering Provider Gap",
+         "1) Outpatient radiology orders lacked referring provider NPI. 2) Auto-resubmission failed without NPI.",
+         "Mandate ordering NPI hard-stop at registration and batch-correct open CO-16 claims.",
+         "Registration hard-stop in PM system", "Priya Nair", "In Review"),
+        (finding_ids[4], client_ids[12], "Aetna", "Timely Filing SLA Blindspot",
+         "1) Out-of-network appeals waited 65+ days for payer fax confirmation. 2) TFL alerts were only checked monthly.",
+         "Activate Control Tower Nearing TFL 30-day automated escalation workflow and certified electronic appeals.",
+         "Real-time TFL countdown alerts at 30/15/7 days", "Derek Vance", "Approved"),
+        (finding_ids[8], client_ids[1], "Cigna", "Clinical Documentation Deficiency",
+         "1) Operative notes and pathology reports were omitted from initial claim packet. 2) Payer issued CO-50 denials.",
+         "Attach clinical summary automatically via payer portal for high-dollar procedures.",
+         "Pre-submission clinical attachment checklist", "Ananya Sharma", "In Review"),
+        (finding_ids[10], client_ids[3], "Medicare Part B", "Queue Prioritization Breakdown",
+         "1) Analysts worked FIFO small balances while >$15K claims remained untouched for 30+ days.",
+         "Enforce AI-weighted High Dollar + TFL priority routing in daily analyst workqueues.",
+         "Supervisor daily High-Dollar No-Touch signoff", "Maya Patel", "Approved"),
+    ]
+    rca_ids = []
+    for i, (fid, cid, payer, cat, why, plan, prev, owner, status) in enumerate(rca_data, start=1):
+        t_date = (today + timedelta(days=7 * i)).isoformat()
+        conn.execute(
+            """
+            INSERT INTO rcas (
+                rca_code, finding_id, client_id, payer, root_cause_category,
+                why_summary, corrective_plan, preventive_control, owner, target_date, status
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (f"RCA-2026-{i:03d}", fid, cid, payer, cat, why, plan, prev, owner, t_date, status),
+        )
+        rca_ids.append(conn.execute("SELECT last_insert_rowid()").fetchone()[0])
+
+    # 6. Seed Actions (16 concrete corrective & claim-level actions)
+    action_templates = [
+        ("Submit L1 Clinical Appeal Packet for UHC CO-50 Cluster", "Clinical Appeal", "Critical", "Open", 48500.0, 3),
+        ("Execute Retro-Auth Blitz on Apex Ortho 91-180 Day Claims", "Auth Recovery", "Critical", "In Progress", 64200.0, 5),
+        ("Assign All 42 Unworked High-Dollar Claims to Senior Analysts", "Queue Rebalance", "High", "Open", 115000.0, 2),
+        ("Escalate Aetna Nearing-TFL Claims to Payer Provider Relations", "Payer Escalation", "Critical", "In Progress", 78900.0, 4),
+        ("Batch Rebill BCBS CO-16 Claims with Validated Referring NPI", "Clearinghouse Rebill", "High", "Completed", 41200.0, -2),
+        ("Verify Medicare Secondary Crossover EOBs Across 18 Claims", "EOB Audit", "Medium", "Open", 29400.0, 10),
+        ("Conduct Payer JOC Call with Cigna Regional Rep on Pending Appeals", "Payer JOC", "High", "In Progress", 83000.0, 6),
+        ("Apply Modifier 59/XS Coding Audit on CO-97 Bundled Claims", "Coding Correction", "Medium", "Open", 34500.0, 9),
+        ("Clear 7-Day TFL Emergency Queue Across Southwest Clients", "TFL Rescue", "Critical", "Open", 92000.0, 1),
+        ("Automate 277CA Rejection Ingestion Alert Rule", "EDI Automation", "High", "Completed", 54000.0, -4),
+        ("Client Billing Liaison Review for Unresolved PR-1 Deductibles", "Client Sync", "Low", "Open", 18700.0, 14),
+        ("Supervisor Audit of No-Touch Claims > 120 Days", "QA Governance", "High", "In Progress", 67500.0, 4),
+    ]
+    for i, (title, atype, prio, status, exp_rec, due_offset) in enumerate(action_templates, start=1):
+        cid = client_ids[(i - 1) % 12]
+        fid = finding_ids[(i - 1) % len(finding_ids)]
+        rid = rca_ids[(i - 1) % len(rca_ids)]
+        owner = collectors[i % len(collectors)]
+        due = (today + timedelta(days=due_offset)).isoformat()
+        conn.execute(
+            """
+            INSERT INTO actions (
+                action_code_ref, client_id, finding_id, rca_id, claim_id,
+                title, action_type, priority, owner, due_date, status, expected_recovery, notes
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                f"ACT-2026-{i:03d}", cid, fid, rid, "", title, atype, prio,
+                owner, due, status, exp_rec,
+                "Tracked in 90+ AR Control Tower SLA board.",
+            ),
+        )
+
+    # 7. Seed Recoveries (30 historical & recent recovery postings)
+    channels = ["Electronic Rebill", "Payer Appeal Won", "Payer Rep Escalation", "Retro-Auth Approved", "COB Crossover"]
+    for i in range(1, 31):
+        cid = client_ids[(i - 1) % 15]
+        payer = PAYERS[i % len(PAYERS)]
+        collector = collectors[i % len(collectors)]
+        rdate = (today - timedelta(days=rng.randint(1, 45))).isoformat()
+        exp_amt = round(rng.uniform(3200, 38000), 2)
+        rec_amt = round(exp_amt * rng.uniform(0.76, 1.0), 2)
+        chan = channels[i % len(channels)]
+        conn.execute(
+            """
+            INSERT INTO recoveries (
+                recovery_code, client_id, claim_id, payer, collector,
+                recovery_date, expected_amount, recovered_amount, recovery_channel, notes
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                f"REC-2026-{i:03d}", cid, f"CLM-26-{10000 + i * 7}", payer, collector,
+                rdate, exp_amt, rec_amt, chan, f"Posted via {chan} remission ERA 835.",
+            ),
+        )
+
+    # 8. Seed Email Escalation Repository (10 tracked escalations)
+    esc_templates = [
+        ("UnitedHealthcare", "provider.relations@uhc-payer.example", "Payer Relations Lead", "Level 2 - Payer JOC", "Escalated", 84200.0,
+         "URGENT: Nearing TFL & High-Dollar CO-197 Batch Escalation — Apex Orthopedic"),
+        ("Aetna", "escalations@aetna-claims.example", "Claims Escalation Desk", "Level 3 - Executive", "Awaiting Response", 118900.0,
+         "CRITICAL TFL ALERT (<14 Days): 14 Claims Pending Clinical Review — Crestline Partners"),
+        ("Cigna", "medical.appeals@cigna-ops.example", "Medical Director Review", "Level 2 - Payer JOC", "Resolved", 52400.0,
+         "Batch Clinical Attachment Submission for CO-50 Orthopedic Spine Claims"),
+        ("BlueCross BlueShield", "rcm.ops@apexortho.example", "Client Practice Admin", "Level 1 - Client Ops", "Sent", 39100.0,
+         "Action Needed: Missing Referring NPI & Signed Orders for 90+ Radiology Backlog"),
+        ("Humana", "ma.providerops@humana.example", "MA Ops Escalation", "Level 2 - Payer JOC", "Sent", 46800.0,
+         "Reconsideration Request: Capitation Misrouting on Outpatient Diagnostic Claims"),
+        ("Medicare Part B", "mac.appeals@novitas-med.example", "MAC Redetermination", "Level 3 - Executive", "Awaiting Response", 71300.0,
+         "Formal Redetermination Packet: High-Dollar Inpatient-to-Outpatient Split Billing"),
+    ]
+    for i, (payer, email, role, lvl, status, risk, subj) in enumerate(esc_templates, start=1):
+        cid = client_ids[(i - 1) % 10]
+        sla_due = (today + timedelta(days=3 + i)).isoformat()
+        body = (
+            f"Dear {role},\n\n"
+            f"We are escalating ${risk:,.2f} in 90+ aged claims with {payer} that are approaching Timely Filing "
+            f"or exceed our High-Dollar SLA threshold.\n\n"
+            f"Requested Resolution: Expedited claims adjudication and confirmation reference within 5 business days.\n\n"
+            f"Regards,\niMagnum 90+ AR Control Tower Operations"
+        )
+        conn.execute(
+            """
+            INSERT INTO escalations (
+                escalation_code, client_id, claim_id, payer, recipient_email,
+                recipient_role, subject, email_body, escalation_level, ar_at_risk, status, sla_due_date, sent_by
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                f"ESC-2026-{i:03d}", cid, "", payer, email, role, subj, body, lvl,
+                risk, status, sla_due, "Maya Patel",
+            ),
+        )
+
+    # 9. Seed Monthly Enterprise Trajectory (Jul 2026 - Dec 2026 showing improvement toward <5%)
+    months = [
+        ("2026-07", total_ent_ar * 1.06, total_ent_ar * 0.118, 11.1, 412000.0),
+        ("2026-08", total_ent_ar * 1.04, total_ent_ar * 0.104, 10.0, 488000.0),
+        ("2026-09", total_ent_ar * 1.03, total_ent_ar * 0.094, 9.1, 535000.0),
+        ("2026-10", total_ent_ar * 1.01, total_ent_ar * 0.083, 8.2, 610000.0),
+        ("2026-11", total_ent_ar * 1.00, total_ent_ar * 0.075, 7.5, 675000.0),
+        ("2026-12", round(total_ent_ar, 2), round(total_ent_90, 2), round((total_ent_90 / max(total_ent_ar, 1.0)) * 100, 2), 742000.0),
+    ]
+    for m_lbl, t_ar, a90, pct, rec in months:
+        conn.execute(
+            """
+            INSERT INTO monthly_trends (month_label, client_id, total_ar, ar_90_plus, pct_90_plus, recovered_amount)
+            VALUES (?, NULL, ?, ?, ?, ?)
+            """,
+            (m_lbl, round(t_ar, 2), round(a90, 2), round(pct, 2), rec),
+        )
+
+    # 10. Seed Audit Logs
+    audit_entries = [
+        ("Sriram Levan", "Administrator", "System", "SEED_INITIALIZED", "105 Clients", "Initialized enterprise Control Tower with 105 clients"),
+        ("Maya Patel", "Operations Manager", "Aging Upload", "BATCH_UPLOAD", "BATCH-20261201-01", "Uploaded December enterprise master aging snapshot"),
+        ("Derek Vance", "Supervisor", "RCA Management", "RCA_APPROVED", "RCA-2026-001", "Approved prior-auth preventive gate for Apex Orthopedic"),
+        ("Priya Nair", "AR Analyst", "Action Tracker", "ACTION_COMPLETED", "ACT-2026-005", "Batch rebilled BCBS CO-16 claims with validated referring NPI"),
+        ("Maya Patel", "Operations Manager", "Email Escalations", "ESCALATION_SENT", "ESC-2026-002", "Sent Level 3 TFL alert to Aetna Claims Escalation Desk"),
+    ]
+    for actor, role, mod, act, ref, det in audit_entries:
+        log_audit(conn, actor, role, mod, act, ref, det)
+
+
+def build_claim_where(filters: Dict[str, Any]) -> Tuple[str, List[Any]]:
+    """Build parameterized WHERE clause supporting all 10 BRD filters + queue/search."""
+    clauses = ["1=1"]
+    params: List[Any] = []
+
+    if filters.get("client_id"):
+        clauses.append("c.client_id = ?")
+        params.append(int(filters["client_id"]))
+    elif filters.get("client"):
+        clauses.append("cl.client_name = ?")
+        params.append(filters["client"])
+
+    if filters.get("payer"):
+        clauses.append("c.payer = ?")
+        params.append(filters["payer"])
+    if filters.get("provider"):
+        clauses.append("c.provider = ?")
+        params.append(filters["provider"])
+    if filters.get("location"):
+        clauses.append("c.location = ?")
+        params.append(filters["location"])
+    if filters.get("collector"):
+        if filters["collector"] == "Unassigned":
+            clauses.append("(c.worked_by = '' OR c.worked_by IS NULL)")
+        else:
+            clauses.append("c.worked_by = ?")
+            params.append(filters["collector"])
+    if filters.get("priority"):
+        clauses.append("c.priority = ?")
+        params.append(filters["priority"])
+    if filters.get("status_code"):
+        clauses.append("c.status_code = ?")
+        params.append(filters["status_code"])
+    if filters.get("action_code"):
+        clauses.append("c.action_code = ?")
+        params.append(filters["action_code"])
+    if filters.get("aging_bucket"):
+        if filters["aging_bucket"] == "90+":
+            clauses.append("c.aging_days > 90")
+        else:
+            clauses.append("c.aging_bucket = ?")
+            params.append(filters["aging_bucket"])
+    if filters.get("inventory_status"):
+        clauses.append("c.inventory_status = ?")
+        params.append(filters["inventory_status"])
+
+    queue = filters.get("queue")
+    if queue == "high_dollar":
+        clauses.append("c.claim_balance >= cl.high_dollar_threshold")
+    elif queue == "no_touch":
+        clauses.append("(c.inventory_status = 'No Touch' OR c.worked_by = '' OR c.worked_by IS NULL)")
+    elif queue == "nearing_tfl":
+        clauses.append("c.nearing_tfl = 1")
+    elif queue == "exceeding_tfl":
+        clauses.append("c.exceeding_tfl = 1")
+    elif queue == "tfl_all":
+        clauses.append("(c.nearing_tfl = 1 OR c.exceeding_tfl = 1)")
+    elif queue == "90_plus":
+        clauses.append("c.aging_days > 90")
+
+    if filters.get("search"):
+        q = f"%{filters['search'].strip()}%"
+        clauses.append(
+            "(c.claim_id LIKE ? OR c.payer LIKE ? OR cl.client_name LIKE ? OR c.status_code LIKE ? OR c.worked_by LIKE ?)"
+        )
+        params.extend([q, q, q, q, q])
+
+    return " AND ".join(clauses), params

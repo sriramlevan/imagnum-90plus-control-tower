@@ -173,6 +173,7 @@ def build_printable_report_html(
     )
     claim_rows = "".join(
         f"<tr><td>{html.escape(str(c['claim_id']))}</td>"
+        f"<td>{html.escape(str(c.get('mrn_chart', '')))}</td>"
         f"<td>{html.escape(str(c['client_name']))}</td>"
         f"<td>{html.escape(str(c['payer']))}</td>"
         f"<td>{c['aging_days']}d</td>"
@@ -231,7 +232,7 @@ def build_printable_report_html(
   </table>
   <h3>Top AI-Prioritized 90+ Claims</h3>
   <table>
-    <thead><tr><th>Claim ID</th><th>Client</th><th>Payer</th><th>Age</th><th>Balance</th><th>AI Score</th><th>Next Action</th></tr></thead>
+    <thead><tr><th>Visit/Claim #</th><th>MRN / Chart #</th><th>Client</th><th>Payer</th><th>Age</th><th>Balance</th><th>AI Score</th><th>Next Action</th></tr></thead>
     <tbody>{claim_rows}</tbody>
   </table>
 </body>

@@ -321,6 +321,7 @@ def _init_postgres_schema(conn: Any) -> None:
             id SERIAL PRIMARY KEY,
             claim_id TEXT NOT NULL UNIQUE,
             client_id INTEGER NOT NULL REFERENCES clients(id),
+            mrn_chart TEXT NOT NULL DEFAULT '',
             payer TEXT NOT NULL,
             provider TEXT NOT NULL,
             location TEXT NOT NULL,
@@ -344,6 +345,7 @@ def _init_postgres_schema(conn: Any) -> None:
             created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
             updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
         )""",
+        "ALTER TABLE claims ADD COLUMN IF NOT EXISTS mrn_chart TEXT NOT NULL DEFAULT ''",
         "ALTER TABLE claims ADD COLUMN IF NOT EXISTS tfl_limit INTEGER NOT NULL DEFAULT 180",
         "ALTER TABLE claims ADD COLUMN IF NOT EXISTS tfl_status TEXT NOT NULL DEFAULT 'Within TFL'",
         "CREATE INDEX IF NOT EXISTS idx_claims_client ON claims(client_id)",
@@ -356,6 +358,7 @@ def _init_postgres_schema(conn: Any) -> None:
             upload_batch_id INTEGER NOT NULL REFERENCES aging_uploads(id),
             client_id INTEGER NOT NULL REFERENCES clients(id),
             claim_id TEXT NOT NULL,
+            mrn_chart TEXT NOT NULL DEFAULT '',
             payer TEXT NOT NULL,
             aging_days INTEGER NOT NULL,
             aging_bucket TEXT NOT NULL,
@@ -364,6 +367,7 @@ def _init_postgres_schema(conn: Any) -> None:
             UNIQUE(upload_batch_id, claim_id)
         )""",
         "CREATE INDEX IF NOT EXISTS idx_snap_batch_client ON upload_claim_snapshots(upload_batch_id, client_id)",
+        "ALTER TABLE upload_claim_snapshots ADD COLUMN IF NOT EXISTS mrn_chart TEXT NOT NULL DEFAULT ''",
         """CREATE TABLE IF NOT EXISTS findings (
             id SERIAL PRIMARY KEY,
             finding_code TEXT NOT NULL UNIQUE,
@@ -524,6 +528,7 @@ def init_schema(conn: Any) -> None:
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             claim_id TEXT NOT NULL UNIQUE,
             client_id INTEGER NOT NULL REFERENCES clients(id),
+            mrn_chart TEXT NOT NULL DEFAULT '',
             payer TEXT NOT NULL,
             provider TEXT NOT NULL,
             location TEXT NOT NULL,
@@ -559,6 +564,7 @@ def init_schema(conn: Any) -> None:
             upload_batch_id INTEGER NOT NULL REFERENCES aging_uploads(id),
             client_id INTEGER NOT NULL REFERENCES clients(id),
             claim_id TEXT NOT NULL,
+            mrn_chart TEXT NOT NULL DEFAULT '',
             payer TEXT NOT NULL,
             aging_days INTEGER NOT NULL,
             aging_bucket TEXT NOT NULL,
@@ -685,10 +691,15 @@ def init_schema(conn: Any) -> None:
     if "last_login_at" not in u_cols:
         conn.execute("ALTER TABLE users ADD COLUMN last_login_at TEXT DEFAULT ''")
     c_cols = {r[1] for r in conn.execute("PRAGMA table_info(claims)").fetchall()}
+    if "mrn_chart" not in c_cols:
+        conn.execute("ALTER TABLE claims ADD COLUMN mrn_chart TEXT NOT NULL DEFAULT ''")
     if "tfl_limit" not in c_cols:
         conn.execute("ALTER TABLE claims ADD COLUMN tfl_limit INTEGER NOT NULL DEFAULT 180")
     if "tfl_status" not in c_cols:
         conn.execute("ALTER TABLE claims ADD COLUMN tfl_status TEXT NOT NULL DEFAULT 'Within TFL'")
+    s_cols = {r[1] for r in conn.execute("PRAGMA table_info(upload_claim_snapshots)").fetchall()}
+    if "mrn_chart" not in s_cols:
+        conn.execute("ALTER TABLE upload_claim_snapshots ADD COLUMN mrn_chart TEXT NOT NULL DEFAULT ''")
 
 
 def log_audit(
@@ -882,6 +893,7 @@ def seed_database(conn: sqlite3.Connection) -> None:
 
         for c_i in range(num_claims):
             claim_id = f"CLM-26-{claim_seq}"
+            mrn_chart = f"MRN-{100000 + claim_seq}"
             claim_seq += 1
             payer = PAYERS[(idx + c_i + rng.randint(0, 3)) % len(PAYERS)]
             provider = providers[(idx + c_i) % len(providers)]
@@ -980,7 +992,7 @@ def seed_database(conn: sqlite3.Connection) -> None:
             batch_id = batch_ids[2] if idx == 0 else (batch_ids[3] if idx == 2 else batch_ids[1])
             claims_to_insert.append(
                 (
-                    claim_id, cid, payer, provider, location, dos, billed, balance,
+                    claim_id, cid, mrn_chart, payer, provider, location, dos, billed, balance,
                     aging_days, bucket, worked_by, last_touch, priority, inv_status,
                     action_code, status_code, nearing_tfl, exceeding_tfl, tfl_limit, tfl_days_remaining, tfl_status, batch_id
                 )
@@ -993,10 +1005,10 @@ def seed_database(conn: sqlite3.Connection) -> None:
     conn.executemany(
         """
         INSERT INTO claims (
-            claim_id, client_id, payer, provider, location, dos, billed_amount, claim_balance,
+            claim_id, client_id, mrn_chart, payer, provider, location, dos, billed_amount, claim_balance,
             aging_days, aging_bucket, worked_by, last_touch_date, priority, inventory_status,
             action_code, status_code, nearing_tfl, exceeding_tfl, tfl_limit, tfl_days_remaining, tfl_status, upload_batch_id
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         claims_to_insert,
     )
@@ -1010,7 +1022,7 @@ def seed_database(conn: sqlite3.Connection) -> None:
     )
 
     clt0_claims = conn.execute(
-        "SELECT claim_id, client_id, payer, aging_days, aging_bucket, claim_balance, inventory_status FROM claims WHERE client_id=?",
+        "SELECT claim_id, client_id, mrn_chart, payer, aging_days, aging_bucket, claim_balance, inventory_status FROM claims WHERE client_id=?",
         (client_ids[0],),
     ).fetchall()
     clt0_tot = sum(float(r["claim_balance"]) for r in clt0_claims)
@@ -1024,30 +1036,30 @@ def seed_database(conn: sqlite3.Connection) -> None:
     conn.executemany(
         """
         INSERT INTO upload_claim_snapshots (
-            upload_batch_id, client_id, claim_id, payer, aging_days, aging_bucket, claim_balance, inventory_status
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            upload_batch_id, client_id, claim_id, mrn_chart, payer, aging_days, aging_bucket, claim_balance, inventory_status
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
-        [(batch_ids[2], r["client_id"], r["claim_id"], r["payer"], r["aging_days"], r["aging_bucket"], r["claim_balance"], r["inventory_status"]) for r in clt0_claims],
+        [(batch_ids[2], r["client_id"], r["claim_id"], r["mrn_chart"], r["payer"], r["aging_days"], r["aging_bucket"], r["claim_balance"], r["inventory_status"]) for r in clt0_claims],
     )
     # Week 1 snapshots = Week 2 claims (with -7 aging days) + 5 claims closed this week (3 in 90+ bucket, 2 in <90 bucket)
     week1_snaps = [
         (
-            batch_ids[0], r["client_id"], r["claim_id"], r["payer"],
+            batch_ids[0], r["client_id"], r["claim_id"], r["mrn_chart"], r["payer"],
             max(1, r["aging_days"] - 7), bucket_from_days(max(1, r["aging_days"] - 7)),
             r["claim_balance"], r["inventory_status"],
         )
         for r in clt0_claims
     ]
     closed_demo = [
-        (batch_ids[0], client_ids[0], "CLM-W1-CLS-901", "UnitedHealthcare", 142, "121-180", 14800.0, "In Progress"),
-        (batch_ids[0], client_ids[0], "CLM-W1-CLS-902", "Aetna", 118, "91-120", 9650.0, "Escalated"),
-        (batch_ids[0], client_ids[0], "CLM-W1-CLS-903", "Cigna", 195, "180+", 11200.0, "Appeal Filed"),
-        (batch_ids[0], client_ids[0], "CLM-W1-CLS-041", "BlueCross BlueShield", 54, "31-60", 3420.0, "In Progress"),
-        (batch_ids[0], client_ids[0], "CLM-W1-CLS-042", "Medicare Part B", 28, "0-30", 1890.0, "Pending Payer"),
+        (batch_ids[0], client_ids[0], "CLM-W1-CLS-901", "MRN-109901", "UnitedHealthcare", 142, "121-180", 14800.0, "In Progress"),
+        (batch_ids[0], client_ids[0], "CLM-W1-CLS-902", "MRN-109902", "Aetna", 118, "91-120", 9650.0, "Escalated"),
+        (batch_ids[0], client_ids[0], "CLM-W1-CLS-903", "MRN-109903", "Cigna", 195, "180+", 11200.0, "Appeal Filed"),
+        (batch_ids[0], client_ids[0], "CLM-W1-CLS-041", "MRN-109041", "BlueCross BlueShield", 54, "31-60", 3420.0, "In Progress"),
+        (batch_ids[0], client_ids[0], "CLM-W1-CLS-042", "MRN-109042", "Medicare Part B", 28, "0-30", 1890.0, "Pending Payer"),
     ]
     week1_snaps.extend(closed_demo)
-    w1_tot = sum(x[6] for x in week1_snaps)
-    w1_90 = sum(x[6] for x in week1_snaps if x[4] > 90)
+    w1_tot = sum(x[7] for x in week1_snaps)
+    w1_90 = sum(x[7] for x in week1_snaps if x[5] > 90)
     conn.execute(
         "UPDATE aging_uploads SET total_rows=?, inserted_rows=?, total_ar_amount=?, ar_90_plus_amount=? WHERE id=?",
         (len(week1_snaps), len(week1_snaps), round(w1_tot, 2), round(w1_90, 2), batch_ids[0]),
@@ -1055,8 +1067,8 @@ def seed_database(conn: sqlite3.Connection) -> None:
     conn.executemany(
         """
         INSERT INTO upload_claim_snapshots (
-            upload_batch_id, client_id, claim_id, payer, aging_days, aging_bucket, claim_balance, inventory_status
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            upload_batch_id, client_id, claim_id, mrn_chart, payer, aging_days, aging_bucket, claim_balance, inventory_status
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         week1_snaps,
     )
@@ -1381,8 +1393,8 @@ def build_claim_where(filters: Dict[str, Any], include_resolved: bool = False) -
     if filters.get("search"):
         q = f"%{filters['search'].strip().lower()}%"
         clauses.append(
-            "(LOWER(c.claim_id) LIKE ? OR LOWER(c.payer) LIKE ? OR LOWER(cl.client_name) LIKE ? OR LOWER(c.status_code) LIKE ? OR LOWER(c.worked_by) LIKE ?)"
+            "(LOWER(c.claim_id) LIKE ? OR LOWER(c.mrn_chart) LIKE ? OR LOWER(c.payer) LIKE ? OR LOWER(cl.client_name) LIKE ? OR LOWER(c.status_code) LIKE ? OR LOWER(c.worked_by) LIKE ?)"
         )
-        params.extend([q, q, q, q, q])
+        params.extend([q, q, q, q, q, q])
 
     return " AND ".join(clauses), params

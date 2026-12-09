@@ -471,8 +471,7 @@ def handle_api_request(
                 for r in conn.execute("SELECT id, client_code, client_name FROM clients ORDER BY client_name").fetchall()
             ]
             payers = [r[0] for r in conn.execute("SELECT DISTINCT payer FROM claims ORDER BY payer").fetchall()]
-            providers = [r[0] for r in conn.execute("SELECT DISTINCT provider FROM claims ORDER BY provider").fetchall()]
-            locations = [r[0] for r in conn.execute("SELECT DISTINCT location FROM claims ORDER BY location").fetchall()]
+            locations = [r[0] for r in conn.execute("SELECT DISTINCT location FROM claims WHERE location != '' ORDER BY location").fetchall()]
             collectors = [
                 r[0]
                 for r in conn.execute(
@@ -493,7 +492,6 @@ def handle_api_request(
                 {
                     "clients": clients,
                     "payers": payers,
-                    "providers": providers,
                     "locations": locations,
                     "collectors": collectors,
                     "worked_by_options": worked_by_options,
@@ -502,6 +500,13 @@ def handle_api_request(
                     "action_codes": ACTION_CODES,
                     "aging_buckets": AGING_BUCKETS,
                     "inventory_statuses": INVENTORY_STATUSES,
+                    "tfl_statuses": [
+                        "TFL Exceeded (No followup happen)",
+                        "TFL Exceeded (Already followup happen)",
+                        "Nearing TFL (No followup happen)",
+                        "Nearing TFL (Already followup happen)",
+                        "Within TFL",
+                    ],
                 },
             )
             return st, ct, bd, extra_headers
@@ -1381,21 +1386,20 @@ def handle_api_request(
                 ).fetchall()
             ]
             headers_row = [
-                "Claim ID", "Client", "Payer", "Provider", "Location", "DOS",
+                "Visit/Claim #", "MRN / Chart #", "Client", "Payer", "Location", "DOS",
                 "Claim Balance", "Aging Days", "Aging Bucket", "Worked By",
-                "Priority", "Inventory Status", "Action Code", "Status Code",
-                "TFL Limit", "TFL Status", "Nearing TFL", "Exceeding TFL", "AI Score", "AI Next Action",
+                "Inventory Status", "Action Code", "Status Code",
+                "TFL Limit", "TFL Status", "AI Score", "AI Next Action",
             ]
             data_rows = []
             for r in rows:
                 sc = score_claim(r)
                 data_rows.append(
                     [
-                        r["claim_id"], r["client_name"], r["payer"], r["provider"], r["location"], r["dos"],
+                        r["claim_id"], r.get("mrn_chart", ""), r["client_name"], r["payer"], r["location"], r["dos"],
                         r["claim_balance"], r["aging_days"], r["aging_bucket"], r["worked_by"] or "Unassigned",
-                        r["priority"], r["inventory_status"], r["action_code"], r["status_code"],
+                        r["inventory_status"], r["action_code"], r["status_code"],
                         r.get("tfl_limit", 180), r.get("tfl_status", ""),
-                        "Yes" if r["nearing_tfl"] else "No", "Yes" if r["exceeding_tfl"] else "No",
                         sc["ai_score"], sc["ai_action_code"],
                     ]
                 )

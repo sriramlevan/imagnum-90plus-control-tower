@@ -17,6 +17,19 @@ HEADER_ALIASES: Dict[str, str] = {
     "claimid": "claim_id",
     "claimno": "claim_id",
     "claimnumber": "claim_id",
+    "claim": "claim_id",
+    "visitclaim": "claim_id",
+    "visitclaimno": "claim_id",
+    "visitclaimnumber": "claim_id",
+    "visitno": "claim_id",
+    "visitid": "claim_id",
+    "mrn": "mrn_chart",
+    "chart": "mrn_chart",
+    "chartno": "mrn_chart",
+    "chartnumber": "mrn_chart",
+    "mrnchart": "mrn_chart",
+    "mrnorchart": "mrn_chart",
+    "mrnorchartno": "mrn_chart",
     "client": "client",
     "clientname": "client",
     "clientcode": "client_code",
@@ -80,9 +93,6 @@ PHI_EXCLUDED_HEADERS = {
     "ssn",
     "socialsecurity",
     "socialsecuritynumber",
-    "mrn",
-    "medicalrecord",
-    "medicalrecordnumber",
     "memberid",
     "subscriberid",
     "policynumber",
@@ -268,8 +278,9 @@ def import_aging_file(
         claim_id = str(norm.get("claim_id") or "").strip()
         if not claim_id:
             rejected += 1
-            errors.append(f"Row {idx}: Missing Claim ID")
+            errors.append(f"Row {idx}: Missing Visit/Claim #")
             continue
+        mrn_chart = str(norm.get("mrn_chart") or "").strip()
 
         # Resolve client
         cid = default_client_id
@@ -325,14 +336,14 @@ def import_aging_file(
             conn.execute(
                 """
                 UPDATE claims SET
-                    client_id=?, payer=?, provider=?, location=?, dos=?, billed_amount=?, claim_balance=?,
+                    client_id=?, mrn_chart=?, payer=?, provider=?, location=?, dos=?, billed_amount=?, claim_balance=?,
                     aging_days=?, aging_bucket=?, worked_by=?, last_touch_date=?, priority=?, inventory_status=?,
                     action_code=?, status_code=?, nearing_tfl=?, exceeding_tfl=?, tfl_limit=?, tfl_days_remaining=?, tfl_status=?,
                     upload_batch_id=?, updated_at=CURRENT_TIMESTAMP
                 WHERE claim_id=?
                 """,
                 (
-                    cid, payer, provider, location, dos, billed_amount, claim_balance,
+                    cid, mrn_chart, payer, provider, location, dos, billed_amount, claim_balance,
                     aging_days, aging_bucket, worked_by, last_touch, priority, inv_status,
                     action_code, status_code, nearing_tfl, exceeding_tfl, tfl_limit, tfl_days, tfl_status,
                     batch_id, claim_id,
@@ -343,13 +354,13 @@ def import_aging_file(
             conn.execute(
                 """
                 INSERT INTO claims (
-                    claim_id, client_id, payer, provider, location, dos, billed_amount, claim_balance,
+                    claim_id, client_id, mrn_chart, payer, provider, location, dos, billed_amount, claim_balance,
                     aging_days, aging_bucket, worked_by, last_touch_date, priority, inventory_status,
                     action_code, status_code, nearing_tfl, exceeding_tfl, tfl_limit, tfl_days_remaining, tfl_status, upload_batch_id
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
-                    claim_id, cid, payer, provider, location, dos, billed_amount, claim_balance,
+                    claim_id, cid, mrn_chart, payer, provider, location, dos, billed_amount, claim_balance,
                     aging_days, aging_bucket, worked_by, last_touch, priority, inv_status,
                     action_code, status_code, nearing_tfl, exceeding_tfl, tfl_limit, tfl_days, tfl_status, batch_id,
                 ),
@@ -363,16 +374,17 @@ def import_aging_file(
         conn.execute(
             """
             INSERT INTO upload_claim_snapshots (
-                upload_batch_id, client_id, claim_id, payer, aging_days, aging_bucket, claim_balance, inventory_status
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                upload_batch_id, client_id, claim_id, mrn_chart, payer, aging_days, aging_bucket, claim_balance, inventory_status
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT (upload_batch_id, claim_id) DO UPDATE SET
+                mrn_chart=excluded.mrn_chart,
                 payer=excluded.payer,
                 aging_days=excluded.aging_days,
                 aging_bucket=excluded.aging_bucket,
                 claim_balance=excluded.claim_balance,
                 inventory_status=excluded.inventory_status
             """,
-            (batch_id, cid, claim_id, payer, aging_days, aging_bucket, claim_balance, inv_status),
+            (batch_id, cid, claim_id, mrn_chart, payer, aging_days, aging_bucket, claim_balance, inv_status),
         )
 
     conn.execute(
@@ -497,6 +509,7 @@ def compare_upload_batches(
             reason = "Removed from recent aging (Paid/Closed)" if curr_c is None else f"Status={curr_c['inventory_status']}"
             entry = {
                 "claim_id": clm_id,
+                "mrn_chart": prev_c.get("mrn_chart", ""),
                 "payer": prev_c["payer"],
                 "prev_aging_days": prev_c["aging_days"],
                 "prev_bucket": prev_c["aging_bucket"],

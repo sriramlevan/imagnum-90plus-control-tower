@@ -86,6 +86,9 @@ function showLoginScreen() {
 }
 
 async function enterAuthenticatedApp() {
+  state.filters = {};
+  state.compareClientId = null;
+  state.lastUploadSummary = null;
   await loadSession();
   document.getElementById("login-screen").classList.add("hidden");
   document.getElementById("app-shell").classList.remove("hidden");
@@ -263,6 +266,8 @@ async function loadFilterOptions() {
   };
 
   fillSelect("f-client_id", opts.clients, (c) => c.id, (c) => `${c.client_code} — ${c.client_name}`);
+  const cltFirst = document.getElementById("f-client_id")?.options?.[0];
+  if (cltFirst) cltFirst.textContent = `All Clients (${opts.clients.length})`;
   fillSelect("f-payer", opts.payers, (x) => x, (x) => x);
   fillSelect("f-provider", opts.providers, (x) => x, (x) => x);
   fillSelect("f-location", opts.locations, (x) => x, (x) => x);
@@ -743,8 +748,8 @@ async function renderPriorityWorkQueue(root) {
                     <td>
                       <select class="inline-select clm-edit" data-cid="${escapeHtml(c.claim_id)}" data-field="worked_by" ${!canEdit ? "disabled" : ""}>
                         <option value="">Unassigned</option>
-                        ${["Priya Nair", "Liam Carter", "Sofia Alvarez", "Noah Jenkins", "Ananya Sharma", "Ethan Brooks", "Chloe Bennett", "Marcus Wright"]
-                          .map((w) => `<option value="${w}" ${c.worked_by === w ? "selected" : ""}>${w}</option>`)
+                        ${(state.options?.worked_by_options || [])
+                          .map((w) => `<option value="${escapeHtml(w)}" ${c.worked_by === w ? "selected" : ""}>${escapeHtml(w)}</option>`)
                           .join("")}
                       </select>
                     </td>
@@ -791,6 +796,9 @@ async function renderPriorityWorkQueue(root) {
           body: { [sel.dataset.field]: sel.value },
         });
         showToast(`Updated ${sel.dataset.cid}`, "success");
+        if (sel.dataset.field === "inventory_status" || sel.dataset.field === "worked_by") {
+          renderPriorityWorkQueue(root);
+        }
       } catch (err) {
         showToast(err.message, "error");
       }
@@ -816,11 +824,9 @@ async function renderClaimsQueue(root, queueType, heading) {
     <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;background:#fffbeb;border:1px solid #fde68a;padding:10px 14px;border-radius:10px">
       <strong style="font-size:12.5px;color:#92400e">Bulk Assign Selected No-Touch Claims:</strong>
       <select id="bulk-collector" class="inline-select">
-        <option value="Priya Nair">Priya Nair</option>
-        <option value="Liam Carter">Liam Carter</option>
-        <option value="Sofia Alvarez">Sofia Alvarez</option>
-        <option value="Noah Jenkins">Noah Jenkins</option>
-        <option value="Ananya Sharma">Ananya Sharma</option>
+        ${(state.options?.worked_by_options?.length ? state.options.worked_by_options : [state.actor])
+          .map((w) => `<option value="${escapeHtml(w)}">${escapeHtml(w)}</option>`)
+          .join("")}
       </select>
       <select id="bulk-action" class="inline-select">
         <option value="">Keep AI/Existing Action</option>
@@ -870,8 +876,8 @@ async function renderClaimsQueue(root, queueType, heading) {
                 <td>
                   <select class="inline-select clm-edit" data-cid="${escapeHtml(c.claim_id)}" data-field="worked_by" ${!canEdit ? "disabled" : ""}>
                     <option value="">Unassigned</option>
-                    ${["Priya Nair", "Liam Carter", "Sofia Alvarez", "Noah Jenkins", "Ananya Sharma", "Ethan Brooks", "Chloe Bennett", "Marcus Wright"]
-                      .map((w) => `<option value="${w}" ${c.worked_by === w ? "selected" : ""}>${w}</option>`)
+                    ${(state.options?.worked_by_options || [])
+                      .map((w) => `<option value="${escapeHtml(w)}" ${c.worked_by === w ? "selected" : ""}>${escapeHtml(w)}</option>`)
                       .join("")}
                   </select>
                 </td>
@@ -910,6 +916,9 @@ async function renderClaimsQueue(root, queueType, heading) {
           body: { [sel.dataset.field]: sel.value },
         });
         showToast(`Updated ${sel.dataset.cid}`, "success");
+        if (sel.dataset.field === "inventory_status" || sel.dataset.field === "worked_by") {
+          renderClaimsQueue(root, queueType, heading);
+        }
       } catch (err) {
         showToast(err.message, "error");
       }
@@ -1709,8 +1718,8 @@ function openNewClientModal() {
       <div class="form-group"><label>Client Name</label><input name="client_name" placeholder="NovaCare Health Group" required/></div>
       <div class="form-group"><label>Specialty</label><input name="specialty" value="Multi-Specialty"/></div>
       <div class="form-group"><label>Region</label><input name="region" value="Southwest"/></div>
-      <div class="form-group"><label>Ops Manager</label><input name="ops_manager" value="Maya Patel"/></div>
-      <div class="form-group"><label>Supervisor</label><input name="supervisor" value="Derek Vance"/></div>
+      <div class="form-group"><label>Ops Manager</label><input name="ops_manager" value="${escapeHtml(state.actor)}"/></div>
+      <div class="form-group"><label>Supervisor</label><input name="supervisor" value="${escapeHtml(state.actor)}"/></div>
       <div class="form-group"><label>Target 90+ %</label><input name="target_90_pct" type="number" step="0.1" value="5.0"/></div>
       <div class="form-group"><label>High Dollar Threshold ($)</label><input name="high_dollar_threshold" type="number" value="5000"/></div>
       <div class="form-group full"><button class="btn btn-primary" type="submit">Create Client</button></div>
@@ -1773,6 +1782,7 @@ function openNewUserModal() {
       const fd = Object.fromEntries(new FormData(e.target).entries());
       await apiFetch("/api/users", { method: "POST", body: fd });
       closeModal();
+      await loadFilterOptions();
       showToast("User created successfully", "success");
       renderCurrentView();
     } catch (err) {
@@ -1835,7 +1845,7 @@ function openNewActionModal() {
       <div class="form-group full"><label>Action Title</label><input name="title" required/></div>
       <div class="form-group"><label>Action Type</label><input name="action_type" value="Payer Escalation"/></div>
       <div class="form-group"><label>Priority</label><select name="priority"><option>Critical</option><option>High</option><option>Medium</option></select></div>
-      <div class="form-group"><label>Owner</label><input name="owner" value="Priya Nair"/></div>
+      <div class="form-group"><label>Owner</label><input name="owner" value="${escapeHtml(state.actor)}"/></div>
       <div class="form-group"><label>Due Date</label><input name="due_date" type="date" value="2026-12-18"/></div>
       <div class="form-group full"><label>Expected Recovery ($)</label><input name="expected_recovery" type="number" value="25000"/></div>
       <div class="form-group full"><button class="btn btn-primary" type="submit">Create Action</button></div>
@@ -1856,7 +1866,7 @@ function openNewRecoveryModal() {
     `<form id="frm-rec" class="form-grid">
       <div class="form-group"><label>Client</label><select name="client_id" required>${clientOptionsHtml()}</select></div>
       <div class="form-group"><label>Payer</label><input name="payer" value="UnitedHealthcare" required/></div>
-      <div class="form-group"><label>Collector</label><input name="collector" value="Priya Nair"/></div>
+      <div class="form-group"><label>Collector</label><input name="collector" value="${escapeHtml(state.actor)}"/></div>
       <div class="form-group"><label>Channel</label><select name="recovery_channel"><option>Payer Appeal Won</option><option>Electronic Rebill</option><option>Payer Rep Escalation</option><option>Retro-Auth Approved</option></select></div>
       <div class="form-group"><label>Expected ($)</label><input name="expected_amount" type="number" step="0.01" value="12000"/></div>
       <div class="form-group"><label>Recovered ($)</label><input name="recovered_amount" type="number" step="0.01" value="11400" required/></div>

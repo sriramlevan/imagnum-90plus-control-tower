@@ -271,6 +271,9 @@ def handle_api_request(
         role = normalize_role(auth_user["role"])
         actor = auth_user["full_name"]
     else:
+        if get_app_env() == "live" and path not in ("/api/health", "/api/auth/config", "/api/auth/login"):
+            st, ct, bd = _json_resp(401, {"error": "Authentication required. Please log in."})
+            return st, ct, bd, {}
         role = normalize_role(headers.get("X-Role") or headers.get("x-role"))
         actor = (headers.get("X-Actor") or headers.get("x-actor") or DEFAULT_ROLE_ACTORS.get(role, "Sriram Levan")).strip()
 

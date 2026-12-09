@@ -11,7 +11,7 @@ import zipfile
 from datetime import date, datetime, timedelta
 from typing import Any, Dict, List, Optional, Tuple
 
-from backend.db import bucket_from_days, log_audit, sync_current_month_trend
+from backend.db import bucket_from_days, classify_tfl, log_audit, parse_dos_date, sync_current_month_trend
 
 HEADER_ALIASES: Dict[str, str] = {
     "claimid": "claim_id",
@@ -56,6 +56,10 @@ HEADER_ALIASES: Dict[str, str] = {
     "pasttfl": "exceeding_tfl",
     "tfldaysremaining": "tfl_days_remaining",
     "tfldays": "tfl_days_remaining",
+    "tfllimit": "tfl_limit",
+    "tfl": "tfl_limit",
+    "tfldayslimit": "tfl_limit",
+    "tflwindow": "tfl_limit",
 }
 
 PHI_EXCLUDED_HEADERS = {
@@ -248,7 +252,7 @@ def import_aging_file(
     total_ar = 0.0
     ar_90_plus = 0.0
     phi_stripped_set: set[str] = set()
-    today = date(2026, 12, 8)
+    today = date.today()
 
     for idx, raw in enumerate(raw_rows, start=2):
         norm: Dict[str, Any] = {}
@@ -286,9 +290,16 @@ def import_aging_file(
         payer = str(norm.get("payer") or "Unspecified").strip() or "Unspecified"
         provider = str(norm.get("provider") or "").strip()
         location = str(norm.get("location") or "").strip()
-        aging_days = _parse_int(norm.get("aging_days"), 95)
+        dos_raw = str(norm.get("dos") or "").strip()
+        dos_parsed = parse_dos_date(dos_raw)
+        if norm.get("aging_days") not in (None, ""):
+            aging_days = _parse_int(norm.get("aging_days"), 95)
+        elif dos_parsed:
+            aging_days = max(0, (today - dos_parsed).days)
+        else:
+            aging_days = 95
         aging_bucket = str(norm.get("aging_bucket") or "").strip() or bucket_from_days(aging_days)
-        dos = str(norm.get("dos") or "").strip() or (today - timedelta(days=aging_days)).isoformat()
+        dos = dos_parsed.isoformat() if dos_parsed else (dos_raw or (today - timedelta(days=aging_days)).isoformat())
         claim_balance = _parse_float(norm.get("claim_balance"), 0.0)
         billed_amount = _parse_float(norm.get("billed_amount"), claim_balance)
         worked_by = str(norm.get("worked_by") or "").strip()
@@ -300,13 +311,13 @@ def import_aging_file(
             priority = "Critical" if aging_days > 120 or claim_balance >= 10000 else ("High" if aging_days > 90 else "Medium")
 
         action_code = str(norm.get("action_code") or "").strip()
-        status_code = str(norm.get("status_code") or "").strip()
-        nearing_tfl = _parse_bool(norm.get("nearing_tfl"))
-        exceeding_tfl = _parse_bool(norm.get("exceeding_tfl"))
-        tfl_days = _parse_int(
-            norm.get("tfl_days_remaining"),
-            -5 if exceeding_tfl else (14 if nearing_tfl else 75),
-        )
+        status_code = str(norm.get("status_code") or "").strip() or "Yet to address"
+        tfl_limit = _parse_int(norm.get("tfl_limit"), 180)
+        tfl_info = classify_tfl(dos, tfl_limit, status_code, fallback_aging_days=aging_days, ref_today=today)
+        nearing_tfl = tfl_info["nearing_tfl"]
+        exceeding_tfl = tfl_info["exceeding_tfl"]
+        tfl_days = tfl_info["tfl_days_remaining"]
+        tfl_status = tfl_info["tfl_status"]
         last_touch = today.isoformat() if worked_by else ""
 
         existing = conn.execute("SELECT id FROM claims WHERE claim_id = ?", (claim_id,)).fetchone()
@@ -316,14 +327,14 @@ def import_aging_file(
                 UPDATE claims SET
                     client_id=?, payer=?, provider=?, location=?, dos=?, billed_amount=?, claim_balance=?,
                     aging_days=?, aging_bucket=?, worked_by=?, last_touch_date=?, priority=?, inventory_status=?,
-                    action_code=?, status_code=?, nearing_tfl=?, exceeding_tfl=?, tfl_days_remaining=?,
+                    action_code=?, status_code=?, nearing_tfl=?, exceeding_tfl=?, tfl_limit=?, tfl_days_remaining=?, tfl_status=?,
                     upload_batch_id=?, updated_at=CURRENT_TIMESTAMP
                 WHERE claim_id=?
                 """,
                 (
                     cid, payer, provider, location, dos, billed_amount, claim_balance,
                     aging_days, aging_bucket, worked_by, last_touch, priority, inv_status,
-                    action_code, status_code, nearing_tfl, exceeding_tfl, tfl_days,
+                    action_code, status_code, nearing_tfl, exceeding_tfl, tfl_limit, tfl_days, tfl_status,
                     batch_id, claim_id,
                 ),
             )
@@ -334,13 +345,13 @@ def import_aging_file(
                 INSERT INTO claims (
                     claim_id, client_id, payer, provider, location, dos, billed_amount, claim_balance,
                     aging_days, aging_bucket, worked_by, last_touch_date, priority, inventory_status,
-                    action_code, status_code, nearing_tfl, exceeding_tfl, tfl_days_remaining, upload_batch_id
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    action_code, status_code, nearing_tfl, exceeding_tfl, tfl_limit, tfl_days_remaining, tfl_status, upload_batch_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     claim_id, cid, payer, provider, location, dos, billed_amount, claim_balance,
                     aging_days, aging_bucket, worked_by, last_touch, priority, inv_status,
-                    action_code, status_code, nearing_tfl, exceeding_tfl, tfl_days, batch_id,
+                    action_code, status_code, nearing_tfl, exceeding_tfl, tfl_limit, tfl_days, tfl_status, batch_id,
                 ),
             )
             inserted += 1

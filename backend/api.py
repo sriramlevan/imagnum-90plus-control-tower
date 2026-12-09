@@ -23,6 +23,7 @@ from backend.db import (
     ROLES,
     STATUS_CODES,
     build_claim_where,
+    classify_tfl,
     get_app_env,
     get_conn,
     get_database_url,
@@ -58,6 +59,7 @@ FILTER_KEYS = (
     "action_code",
     "aging_bucket",
     "inventory_status",
+    "tfl_status",
     "queue",
     "search",
 )
@@ -758,6 +760,34 @@ def handle_api_request(
                     counts[tb] = {"count": r["cnt"], "balance": round(float(r["bal"]), 2)}
             st, ct, bd = _json_resp(200, {"buckets": counts})
             return st, ct, bd, extra_headers
+
+        if method == "GET" and path == "/api/claims/tfl-summary":
+            filters = extract_filters(query)
+            filters.pop("queue", None)
+            filters.pop("tfl_status", None)
+            where_sql, params = build_claim_where(filters)
+            rows = conn.execute(
+                f"""
+                SELECT c.tfl_status, COUNT(*) AS cnt, COALESCE(SUM(c.claim_balance), 0) AS bal
+                FROM claims c
+                JOIN clients cl ON c.client_id = cl.id
+                WHERE {where_sql} AND (c.nearing_tfl = 1 OR c.exceeding_tfl = 1)
+                GROUP BY c.tfl_status
+                """,
+                params,
+            ).fetchall()
+            cats = {
+                "TFL Exceeded (No followup happen)": {"count": 0, "balance": 0.0},
+                "TFL Exceeded (Already followup happen)": {"count": 0, "balance": 0.0},
+                "Nearing TFL (No followup happen)": {"count": 0, "balance": 0.0},
+                "Nearing TFL (Already followup happen)": {"count": 0, "balance": 0.0},
+            }
+            for r in rows:
+                st_key = r["tfl_status"]
+                if st_key in cats:
+                    cats[st_key] = {"count": r["cnt"], "balance": round(float(r["bal"]), 2)}
+            st, ct, bd = _json_resp(200, {"tfl_summary": cats})
+            return st, ct, bd, extra_headers
         if method == "GET" and path == "/api/claims":
             filters = extract_filters(query)
             where_sql, params = build_claim_where(filters)
@@ -824,16 +854,27 @@ def handle_api_request(
             action_code = data.get("action_code", existing["action_code"])
             priority = data.get("priority", existing["priority"])
             status_code = data.get("status_code", existing["status_code"])
-            last_touch = date(2026, 12, 8).isoformat() if worked_by else existing["last_touch_date"]
+            last_touch = date.today().isoformat() if worked_by else existing["last_touch_date"]
+            tfl_info = classify_tfl(
+                existing["dos"],
+                existing["tfl_limit"] if "tfl_limit" in existing.keys() else 180,
+                status_code,
+                fallback_aging_days=existing["aging_days"],
+            )
 
             conn.execute(
                 """
                 UPDATE claims
                 SET worked_by=?, inventory_status=?, action_code=?, priority=?, status_code=?,
+                    nearing_tfl=?, exceeding_tfl=?, tfl_days_remaining=?, tfl_status=?,
                     last_touch_date=?, updated_at=CURRENT_TIMESTAMP
                 WHERE claim_id=?
                 """,
-                (worked_by, inv_status, action_code, priority, status_code, last_touch, claim_id),
+                (
+                    worked_by, inv_status, action_code, priority, status_code,
+                    tfl_info["nearing_tfl"], tfl_info["exceeding_tfl"], tfl_info["tfl_days_remaining"], tfl_info["tfl_status"],
+                    last_touch, claim_id,
+                ),
             )
             log_audit(
                 conn,
@@ -1343,7 +1384,7 @@ def handle_api_request(
                 "Claim ID", "Client", "Payer", "Provider", "Location", "DOS",
                 "Claim Balance", "Aging Days", "Aging Bucket", "Worked By",
                 "Priority", "Inventory Status", "Action Code", "Status Code",
-                "Nearing TFL", "Exceeding TFL", "AI Score", "AI Next Action",
+                "TFL Limit", "TFL Status", "Nearing TFL", "Exceeding TFL", "AI Score", "AI Next Action",
             ]
             data_rows = []
             for r in rows:
@@ -1353,6 +1394,7 @@ def handle_api_request(
                         r["claim_id"], r["client_name"], r["payer"], r["provider"], r["location"], r["dos"],
                         r["claim_balance"], r["aging_days"], r["aging_bucket"], r["worked_by"] or "Unassigned",
                         r["priority"], r["inventory_status"], r["action_code"], r["status_code"],
+                        r.get("tfl_limit", 180), r.get("tfl_status", ""),
                         "Yes" if r["nearing_tfl"] else "No", "Yes" if r["exceeding_tfl"] else "No",
                         sc["ai_score"], sc["ai_action_code"],
                     ]

@@ -47,6 +47,7 @@ STATUS_CODES = [
     "PEND-REVIEW",
     "NO-RESPONSE",
     "CLEAN-IN-PROCESS",
+    "Yet to address",
 ]
 
 ACTION_CODES = [
@@ -201,6 +202,61 @@ def get_conn(db_path: Optional[Path] = None) -> Iterator[Any]:
         sconn.close()
 
 
+def parse_dos_date(dos_str: str) -> Optional[date]:
+    s = (dos_str or "").strip()
+    if not s:
+        return None
+    for fmt in ("%Y-%m-%d", "%m/%d/%Y", "%m-%d-%Y", "%Y/%m/%d", "%d-%m-%Y", "%d/%m/%Y"):
+        try:
+            return datetime.strptime(s[:10], fmt).date()
+        except ValueError:
+            continue
+    return None
+
+
+def classify_tfl(
+    dos_str: str,
+    tfl_limit: int,
+    status_code: str,
+    fallback_aging_days: int = 0,
+    ref_today: Optional[date] = None,
+) -> Dict[str, Any]:
+    """
+    Auto-calculate Nearing TFL (within 15 days), TFL Exceeded (<0 days remaining),
+    and whether followup has happened based on Status Code == 'Yet to address'.
+    """
+    today_d = ref_today or date.today()
+    dos_d = parse_dos_date(dos_str)
+    days_elapsed = max(0, (today_d - dos_d).days) if dos_d else max(0, int(fallback_aging_days or 0))
+    limit_val = max(1, int(tfl_limit or 180))
+    remaining = limit_val - days_elapsed
+    yet_to_addr = (status_code or "").strip().lower() == "yet to address"
+
+    if remaining < 0:
+        return {
+            "tfl_limit": limit_val,
+            "tfl_days_remaining": remaining,
+            "nearing_tfl": 0,
+            "exceeding_tfl": 1,
+            "tfl_status": "TFL Exceeded (No followup happen)" if yet_to_addr else "TFL Exceeded (Already followup happen)",
+        }
+    if remaining <= 15:
+        return {
+            "tfl_limit": limit_val,
+            "tfl_days_remaining": remaining,
+            "nearing_tfl": 1,
+            "exceeding_tfl": 0,
+            "tfl_status": "Nearing TFL (No followup happen)" if yet_to_addr else "Nearing TFL (Already followup happen)",
+        }
+    return {
+        "tfl_limit": limit_val,
+        "tfl_days_remaining": remaining,
+        "nearing_tfl": 0,
+        "exceeding_tfl": 0,
+        "tfl_status": "Within TFL",
+    }
+
+
 def bucket_from_days(aging_days: int) -> str:
     if aging_days <= 30:
         return "0-30"
@@ -281,11 +337,15 @@ def _init_postgres_schema(conn: Any) -> None:
             status_code TEXT NOT NULL DEFAULT '',
             nearing_tfl SMALLINT NOT NULL DEFAULT 0,
             exceeding_tfl SMALLINT NOT NULL DEFAULT 0,
+            tfl_limit INTEGER NOT NULL DEFAULT 180,
             tfl_days_remaining INTEGER NOT NULL DEFAULT 90,
+            tfl_status TEXT NOT NULL DEFAULT 'Within TFL',
             upload_batch_id INTEGER REFERENCES aging_uploads(id),
             created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
             updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
         )""",
+        "ALTER TABLE claims ADD COLUMN IF NOT EXISTS tfl_limit INTEGER NOT NULL DEFAULT 180",
+        "ALTER TABLE claims ADD COLUMN IF NOT EXISTS tfl_status TEXT NOT NULL DEFAULT 'Within TFL'",
         "CREATE INDEX IF NOT EXISTS idx_claims_client ON claims(client_id)",
         "CREATE INDEX IF NOT EXISTS idx_claims_bucket ON claims(aging_bucket)",
         "CREATE INDEX IF NOT EXISTS idx_claims_payer ON claims(payer)",
@@ -480,7 +540,9 @@ def init_schema(conn: Any) -> None:
             status_code TEXT NOT NULL DEFAULT '',
             nearing_tfl INTEGER NOT NULL DEFAULT 0,
             exceeding_tfl INTEGER NOT NULL DEFAULT 0,
+            tfl_limit INTEGER NOT NULL DEFAULT 180,
             tfl_days_remaining INTEGER NOT NULL DEFAULT 90,
+            tfl_status TEXT NOT NULL DEFAULT 'Within TFL',
             upload_batch_id INTEGER REFERENCES aging_uploads(id),
             created_at TEXT NOT NULL DEFAULT (datetime('now')),
             updated_at TEXT NOT NULL DEFAULT (datetime('now'))
@@ -622,6 +684,11 @@ def init_schema(conn: Any) -> None:
         conn.execute("ALTER TABLE users ADD COLUMN password_hash TEXT NOT NULL DEFAULT ''")
     if "last_login_at" not in u_cols:
         conn.execute("ALTER TABLE users ADD COLUMN last_login_at TEXT DEFAULT ''")
+    c_cols = {r[1] for r in conn.execute("PRAGMA table_info(claims)").fetchall()}
+    if "tfl_limit" not in c_cols:
+        conn.execute("ALTER TABLE claims ADD COLUMN tfl_limit INTEGER NOT NULL DEFAULT 180")
+    if "tfl_status" not in c_cols:
+        conn.execute("ALTER TABLE claims ADD COLUMN tfl_status TEXT NOT NULL DEFAULT 'Within TFL'")
 
 
 def log_audit(
@@ -850,20 +917,37 @@ def seed_database(conn: sqlite3.Connection) -> None:
                 balance = round(rng.uniform(950, 4800), 2)
             billed = round(balance * rng.uniform(1.15, 1.85), 2)
 
-            # TFL logic (payer TFL typically 90, 120, 180, or 365 days; create clear Nearing & Exceeding TFL)
-            exceeding_tfl = 0
-            nearing_tfl = 0
+            # TFL logic using TFL Limit (90, 120, 180, 365) & DOS vs today + Status Code ('Yet to address' vs others)
             if aging_days >= 180 and rng.random() < 0.45:
-                exceeding_tfl = 1
+                tfl_limit = 180
                 tfl_days_remaining = -rng.randint(1, 35)
+                if tfl_days_remaining < 0:
+                    aging_days = tfl_limit + abs(tfl_days_remaining)
+                    dos = (today - timedelta(days=aging_days)).isoformat()
             elif aging_days >= 91 and rng.random() < 0.38:
-                nearing_tfl = 1
-                tfl_days_remaining = rng.randint(2, 28)
+                tfl_limit = 120 if aging_days <= 120 else 180
+                tfl_days_remaining = rng.randint(2, 15)
+                dos = (today - timedelta(days=max(1, tfl_limit - tfl_days_remaining))).isoformat()
             elif aging_days >= 65 and rng.random() < 0.14:
-                nearing_tfl = 1
-                tfl_days_remaining = rng.randint(8, 29)
+                tfl_limit = 90
+                tfl_days_remaining = rng.randint(4, 15)
+                dos = (today - timedelta(days=max(1, tfl_limit - tfl_days_remaining))).isoformat()
             else:
-                tfl_days_remaining = rng.randint(35, 190)
+                tfl_limit = 180 if aging_days < 150 else 365
+                tfl_days_remaining = max(20, tfl_limit - aging_days)
+
+            if is_90_plus:
+                status_code = "Yet to address" if rng.random() < 0.28 else rng.choice(STATUS_CODES[:-2])
+                action_code = rng.choice(ACTION_CODES)
+            else:
+                status_code = "Yet to address" if rng.random() < 0.15 else rng.choice(["CLEAN-IN-PROCESS", "PEND-REVIEW", "PR-1 Deductible", "CO-16 Missing Info"])
+                action_code = rng.choice(["PAYER_CALL", "EOB_VERIFY", "REBILL", "CLIENT_INFO"])
+
+            tfl_info = classify_tfl(dos, tfl_limit, status_code, fallback_aging_days=aging_days, ref_today=today)
+            nearing_tfl = tfl_info["nearing_tfl"]
+            exceeding_tfl = tfl_info["exceeding_tfl"]
+            tfl_days_remaining = tfl_info["tfl_days_remaining"]
+            tfl_status = tfl_info["tfl_status"]
 
             # Worked By & Inventory Status (No Touch vs In Progress vs Escalated vs Appeal Filed)
             if is_90_plus and rng.random() < 0.30:
@@ -893,19 +977,12 @@ def seed_database(conn: sqlite3.Connection) -> None:
             else:
                 priority = "Low"
 
-            if is_90_plus:
-                status_code = rng.choice(STATUS_CODES[:-1])
-                action_code = rng.choice(ACTION_CODES)
-            else:
-                status_code = rng.choice(["CLEAN-IN-PROCESS", "PEND-REVIEW", "PR-1 Deductible", "CO-16 Missing Info"])
-                action_code = rng.choice(["PAYER_CALL", "EOB_VERIFY", "REBILL", "CLIENT_INFO"])
-
             batch_id = batch_ids[2] if idx == 0 else (batch_ids[3] if idx == 2 else batch_ids[1])
             claims_to_insert.append(
                 (
                     claim_id, cid, payer, provider, location, dos, billed, balance,
                     aging_days, bucket, worked_by, last_touch, priority, inv_status,
-                    action_code, status_code, nearing_tfl, exceeding_tfl, tfl_days_remaining, batch_id
+                    action_code, status_code, nearing_tfl, exceeding_tfl, tfl_limit, tfl_days_remaining, tfl_status, batch_id
                 )
             )
             tot_ar += balance
@@ -918,8 +995,8 @@ def seed_database(conn: sqlite3.Connection) -> None:
         INSERT INTO claims (
             claim_id, client_id, payer, provider, location, dos, billed_amount, claim_balance,
             aging_days, aging_bucket, worked_by, last_touch_date, priority, inventory_status,
-            action_code, status_code, nearing_tfl, exceeding_tfl, tfl_days_remaining, upload_batch_id
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            action_code, status_code, nearing_tfl, exceeding_tfl, tfl_limit, tfl_days_remaining, tfl_status, upload_batch_id
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         claims_to_insert,
     )
@@ -1286,8 +1363,20 @@ def build_claim_where(filters: Dict[str, Any], include_resolved: bool = False) -
         clauses.append("c.exceeding_tfl = 1")
     elif queue == "tfl_all":
         clauses.append("(c.nearing_tfl = 1 OR c.exceeding_tfl = 1)")
+    elif queue == "tfl_exceeded_no_followup":
+        clauses.append("c.tfl_status = 'TFL Exceeded (No followup happen)'")
+    elif queue == "tfl_exceeded_followup":
+        clauses.append("c.tfl_status = 'TFL Exceeded (Already followup happen)'")
+    elif queue == "tfl_nearing_no_followup":
+        clauses.append("c.tfl_status = 'Nearing TFL (No followup happen)'")
+    elif queue == "tfl_nearing_followup":
+        clauses.append("c.tfl_status = 'Nearing TFL (Already followup happen)'")
     elif queue == "90_plus":
         clauses.append("c.aging_days > 90")
+
+    if filters.get("tfl_status"):
+        clauses.append("c.tfl_status = ?")
+        params.append(filters["tfl_status"])
 
     if filters.get("search"):
         q = f"%{filters['search'].strip().lower()}%"

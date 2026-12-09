@@ -23,6 +23,7 @@ from backend.db import (
     ROLES,
     STATUS_CODES,
     build_claim_where,
+    get_app_env,
     get_conn,
     log_audit,
 )
@@ -290,14 +291,27 @@ def handle_api_request(
         if method == "GET" and path == "/api/health":
             c_cnt = conn.execute("SELECT COUNT(*) FROM clients").fetchone()[0]
             clm_cnt = conn.execute("SELECT COUNT(*) FROM claims").fetchone()[0]
+            env_mode = get_app_env()
             st, ct, bd = _json_resp(
                 200,
                 {
                     "status": "ok",
                     "app": "iMagnum 90+ AR Control Tower",
+                    "env_mode": env_mode,
                     "clients_count": c_cnt,
                     "claims_count": clm_cnt,
                     "target_90_pct": 5.0,
+                },
+            )
+            return st, ct, bd, extra_headers
+
+        if method == "GET" and path == "/api/auth/config":
+            env_mode = get_app_env()
+            st, ct, bd = _json_resp(
+                200,
+                {
+                    "env_mode": env_mode,
+                    "show_demo_logins": env_mode != "live",
                 },
             )
             return st, ct, bd, extra_headers

@@ -338,28 +338,44 @@ def log_audit(
     )
 
 
+def get_app_env() -> str:
+    env = (os.environ.get("APP_ENV") or "uat").strip().lower()
+    return "live" if env in ("live", "prod", "production") else "uat"
+
+
 def seed_database(conn: sqlite3.Connection) -> None:
-    count = conn.execute("SELECT COUNT(*) FROM clients").fetchone()[0]
-    if count > 0:
+    app_env = get_app_env()
+    user_count = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+    client_count = conn.execute("SELECT COUNT(*) FROM clients").fetchone()[0]
+
+    from backend.rbac import hash_password
+    admin_pw = os.environ.get("ADMIN_PASSWORD") or "Admin@123"
+
+    if user_count == 0:
+        if app_env == "live":
+            conn.execute(
+                "INSERT INTO users (username, full_name, email, role, password_hash, assigned_clients) VALUES (?, ?, ?, ?, ?, ?)",
+                ("admin.sriram", "Sriram Levan", "sriram.levan@imagnumhealth.com", "Administrator", hash_password(admin_pw), "ALL"),
+            )
+            log_audit(conn, "System", "Administrator", "System", "LIVE_INITIALIZED", "Admin Only", "Initialized clean Live environment with Administrator login only")
+            return
+        users = [
+            ("admin.sriram", "Sriram Levan", "sriram.levan@imagnumhealth.com", "Administrator", hash_password(admin_pw), "ALL"),
+            ("ops.maya", "Maya Patel", "maya.patel@imagnumhealth.com", "Operations Manager", hash_password("Ops@123"), "ALL"),
+            ("sup.derek", "Derek Vance", "derek.vance@imagnumhealth.com", "Supervisor", hash_password("Sup@123"), "ALL"),
+            ("ar.priya", "Priya Nair", "priya.nair@imagnumhealth.com", "AR Analyst", hash_password("Analyst@123"), "ALL"),
+            ("exec.robert", "Robert Sterling", "robert.sterling@imagnumhealth.com", "Leadership", hash_password("Exec@123"), "ALL"),
+        ]
+        conn.executemany(
+            "INSERT INTO users (username, full_name, email, role, password_hash, assigned_clients) VALUES (?, ?, ?, ?, ?, ?)",
+            users,
+        )
+
+    if app_env == "live" or client_count > 0:
         return
 
     rng = random.Random(9050)
     today = date(2026, 12, 8)
-
-    # 1. Seed Users (all 5 BRD roles with hashed passwords)
-    from backend.rbac import hash_password
-
-    users = [
-        ("admin.sriram", "Sriram Levan", "sriram.levan@imagnumhealth.com", "Administrator", hash_password("Admin@123"), "ALL"),
-        ("ops.maya", "Maya Patel", "maya.patel@imagnumhealth.com", "Operations Manager", hash_password("Ops@123"), "ALL"),
-        ("sup.derek", "Derek Vance", "derek.vance@imagnumhealth.com", "Supervisor", hash_password("Sup@123"), "ALL"),
-        ("ar.priya", "Priya Nair", "priya.nair@imagnumhealth.com", "AR Analyst", hash_password("Analyst@123"), "ALL"),
-        ("exec.robert", "Robert Sterling", "robert.sterling@imagnumhealth.com", "Leadership", hash_password("Exec@123"), "ALL"),
-    ]
-    conn.executemany(
-        "INSERT INTO users (username, full_name, email, role, password_hash, assigned_clients) VALUES (?, ?, ?, ?, ?, ?)",
-        users,
-    )
 
     # 2. Seed 105 Clients (enterprise 100+ client support)
     specialties = [

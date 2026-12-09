@@ -1,12 +1,14 @@
 /** API & RBAC client for iMagnum 90+ AR Control Tower */
 
 export const state = {
+  token: localStorage.getItem("ct_token") || "",
   role: "Administrator",
   actor: "Sriram Levan",
   permissions: [],
   filters: {},
   options: null,
   currentView: "dashboard",
+  pqTab: "90+",
 };
 
 export function buildQuery(paramsObj = {}) {
@@ -26,6 +28,9 @@ export async function apiFetch(path, opts = {}) {
     "X-Actor": state.actor,
     ...(opts.headers || {}),
   };
+  if (state.token) {
+    headers["Authorization"] = `Bearer ${state.token}`;
+  }
   if (opts.body && typeof opts.body !== "string") {
     headers["Content-Type"] = "application/json";
     opts = { ...opts, body: JSON.stringify(opts.body) };

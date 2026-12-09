@@ -18,6 +18,7 @@ import {
 const VIEW_META = {
   dashboard: ["Executive Dashboard", "Real-time multi-client 90+ AR command & AI path-to-5% intelligence"],
   leadership: ["Leadership Dashboard", "100+ client portfolio compliance matrix & Operations Manager scorecards"],
+  priority_queue: ["Priority Work Queue", "Segmented claim workqueues across 90+, 31-60, 61-90, and 0-30 aging buckets"],
   high_dollar: ["High Dollar Inventory", "Prioritized high-balance claims with AI recovery probability & next-best-action"],
   no_touch: ["No Touch Inventory", "Unworked & unassigned aged claims with bulk triage & auto-routing"],
   nearing_tfl: ["Nearing TFL Dashboard", "Timely Filing Limit countdown radar & one-click payer escalation"],
@@ -26,9 +27,10 @@ const VIEW_META = {
   actions: ["Action Tracker", "SLA-governed corrective & appeal tasks across collectors and payers"],
   recoveries: ["Recovery Tracker", "Expected vs. realized 90+ AR recoveries by channel and collector"],
   escalations: ["Email Escalation Repository", "Logged payer/client escalations with AI-drafted outreach templates"],
-  aging_upload: ["Aging Upload", "Ingest CSV, TSV, or Excel (.xlsx) aging reports across all BRD columns"],
+  aging_upload: ["Aging Upload & Weekly Comparison", "Ingest CSV/TSV/XLSX aging files and compare closed 90+ vs <90 claims week-over-week"],
   clients: ["Client Master", "Enterprise directory supporting 100+ healthcare RCM clients & SLA thresholds"],
-  audit: ["Audit Trail", "Immutable governance log of uploads, claim edits, findings, RCAs & escalations"],
+  users: ["User Management", "Create portal users, assign RBAC roles, and manage access"],
+  audit: ["Audit Trail", "Immutable governance log of logins, uploads, claim edits, findings, RCAs & escalations"],
 };
 
 const FILTER_SELECT_IDS = [
@@ -46,8 +48,70 @@ const FILTER_SELECT_IDS = [
 
 async function init() {
   bindShellEvents();
-  await Promise.all([loadSession(), loadFilterOptions()]);
+  bindLoginEvents();
+  if (state.token) {
+    try {
+      await enterAuthenticatedApp();
+      return;
+    } catch {
+      state.token = "";
+      localStorage.removeItem("ct_token");
+    }
+  }
+  showLoginScreen();
+}
+
+function showLoginScreen() {
+  document.getElementById("login-screen").classList.remove("hidden");
+  document.getElementById("app-shell").classList.add("hidden");
+}
+
+async function enterAuthenticatedApp() {
+  await loadSession();
+  document.getElementById("login-screen").classList.add("hidden");
+  document.getElementById("app-shell").classList.remove("hidden");
+  await loadFilterOptions();
   await renderCurrentView();
+}
+
+function bindLoginEvents() {
+  const form = document.getElementById("login-form");
+  const errBox = document.getElementById("login-error");
+
+  const doLogin = async (username, password) => {
+    errBox.classList.add("hidden");
+    try {
+      const res = await apiFetch("/api/auth/login", {
+        method: "POST",
+        body: { username, password },
+      });
+      state.token = res.token;
+      state.role = res.user.role;
+      state.actor = res.user.full_name;
+      state.permissions = res.permissions || [];
+      localStorage.setItem("ct_token", res.token);
+      await enterAuthenticatedApp();
+      showToast(`Welcome, ${state.actor} (${state.role})`, "success");
+    } catch (err) {
+      errBox.textContent = err.message;
+      errBox.classList.remove("hidden");
+    }
+  };
+
+  form.addEventListener("submit", (e) => {
+    e.preventDefault();
+    const u = document.getElementById("login-username").value.trim();
+    const p = document.getElementById("login-password").value;
+    doLogin(u, p);
+  });
+
+  document.querySelectorAll(".demo-login-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      document.getElementById("login-username").value = btn.dataset.user;
+      document.getElementById("login-password").value = btn.dataset.pass;
+      doLogin(btn.dataset.user, btn.dataset.pass);
+    });
+  });
 }
 
 function bindShellEvents() {
@@ -63,11 +127,12 @@ function bindShellEvents() {
     document.getElementById("sidebar").classList.toggle("open");
   });
 
-  document.getElementById("role-switcher").addEventListener("change", async (e) => {
-    state.role = e.target.value;
-    await loadSession();
-    showToast(`Switched active role to ${state.role}`, "success");
-    await renderCurrentView();
+  document.getElementById("logout-btn").addEventListener("click", async () => {
+    await apiFetch("/api/auth/logout", { method: "POST" }).catch(() => {});
+    state.token = "";
+    localStorage.removeItem("ct_token");
+    showLoginScreen();
+    showToast("Signed out", "info");
   });
 
   document.getElementById("toggle-filters-btn").addEventListener("click", (e) => {
@@ -153,9 +218,10 @@ async function loadSession() {
   state.role = sess.role;
   state.actor = sess.actor;
   state.permissions = sess.permissions || [];
-  document.getElementById("role-switcher").value = state.role;
-  document.getElementById("actor-display").textContent = `Actor: ${state.actor}`;
+  document.getElementById("actor-display").textContent = state.actor;
+  document.getElementById("role-display").textContent = state.role;
   document.getElementById("nav-audit-btn").classList.toggle("hidden", !hasPerm("view_audit"));
+  document.getElementById("nav-users-btn").classList.toggle("hidden", !hasPerm("manage_users"));
 }
 
 async function loadFilterOptions() {
@@ -188,6 +254,7 @@ async function loadFilterOptions() {
   fillSelect("f-inventory_status", opts.inventory_statuses, (x) => x, (x) => x);
 
   const bucketSel = document.getElementById("f-aging_bucket");
+  while (bucketSel.options.length > 2) bucketSel.remove(2);
   opts.aging_buckets.forEach((b) => {
     const o = document.createElement("option");
     o.value = b;
@@ -204,7 +271,7 @@ function switchView(view) {
   const [title, sub] = VIEW_META[view] || ["Control Tower", ""];
   document.getElementById("page-title").textContent = title;
   document.getElementById("page-subtitle").textContent = sub;
-  const showFilterBar = ["dashboard", "high_dollar", "no_touch", "nearing_tfl"].includes(view);
+  const showFilterBar = ["dashboard", "priority_queue", "high_dollar", "no_touch", "nearing_tfl"].includes(view);
   document.getElementById("global-filter-bar").classList.toggle("hidden", !showFilterBar);
   renderCurrentView();
 }
@@ -219,6 +286,9 @@ async function renderCurrentView() {
         break;
       case "leadership":
         await renderLeadershipDashboard(root);
+        break;
+      case "priority_queue":
+        await renderPriorityWorkQueue(root);
         break;
       case "high_dollar":
         await renderClaimsQueue(root, "high_dollar", "High Dollar Claims Inventory");
@@ -249,6 +319,9 @@ async function renderCurrentView() {
         break;
       case "clients":
         await renderClients(root);
+        break;
+      case "users":
+        await renderUsers(root);
         break;
       case "audit":
         await renderAuditTrail(root);
@@ -574,6 +647,135 @@ async function renderLeadershipDashboard(root) {
   renderRows();
   document.getElementById("lead-search").addEventListener("input", renderRows);
   document.getElementById("lead-tier").addEventListener("change", renderRows);
+}
+
+/* ==================== 2B. PRIORITY WORK QUEUE (4 BUCKET TABS) ==================== */
+async function renderPriorityWorkQueue(root) {
+  const countsQuery = buildQuery(state.filters);
+  const tabKey = state.pqTab || "90+";
+  const qClaims = buildQuery({ ...state.filters, aging_bucket: tabKey, sort: "claim_balance", page_size: 80 });
+  const [countsData, claimsData] = await Promise.all([
+    apiFetch(`/api/claims/bucket-counts${countsQuery}`),
+    apiFetch(`/api/claims${qClaims}`),
+  ]);
+  const buckets = countsData.buckets || {};
+  const claims = claimsData.claims || [];
+  const canEdit = hasPerm("edit_claims");
+
+  const tabs = [
+    { key: "90+", label: "90+ Claims", badgeClass: "badge-danger" },
+    { key: "31-60", label: "31-60 Claims", badgeClass: "badge-info" },
+    { key: "61-90", label: "61-90 Claims", badgeClass: "badge-warn" },
+    { key: "0-30", label: "0-30 Aging Claims", badgeClass: "badge-success" },
+  ];
+
+  root.innerHTML = `
+    <div class="card">
+      <div class="card-header">
+        <div>
+          <h3 class="card-title">Priority Work Queue by Aging Bucket</h3>
+          <div class="card-subtitle">Prioritized by AI Risk Score &amp; Claim Balance across 90+, 31-60, 61-90, and 0-30 buckets</div>
+        </div>
+      </div>
+      <div class="tab-bar">
+        ${tabs
+          .map((t) => {
+            const info = buckets[t.key] || { count: 0, balance: 0 };
+            return `
+            <button class="tab-btn ${tabKey === t.key ? "active" : ""}" data-pqtab="${t.key}">
+              <span>${t.label}</span>
+              <span class="badge ${t.badgeClass} num">${info.count} &bull; ${fmtCompactCurrency(info.balance)}</span>
+            </button>`;
+          })
+          .join("")}
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>AI Score</th><th>Claim ID</th><th>Client</th><th>Payer</th><th>Age / Bucket</th>
+              <th>Balance</th><th>TFL Window</th><th>Worked By</th><th>Inv Status</th><th>Action Code</th><th>AI Next Action</th><th>Tools</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${
+              claims.length
+                ? claims
+                    .map(
+                      (c) => `
+                  <tr>
+                    <td><span class="badge ${c.ai_score >= 80 ? "badge-danger" : "badge-ai"} num">${c.ai_score}</span></td>
+                    <td><strong>${escapeHtml(c.claim_id)}</strong><div style="font-size:11px;color:#64748b">${escapeHtml(c.status_code)}</div></td>
+                    <td>${escapeHtml(c.client_name)}</td>
+                    <td>${escapeHtml(c.payer)}</td>
+                    <td class="num">${c.aging_days}d <span class="badge badge-neutral">${escapeHtml(c.aging_bucket)}</span></td>
+                    <td class="num"><strong>${fmtCurrency(c.claim_balance)}</strong></td>
+                    <td>${
+                      c.exceeding_tfl
+                        ? `<span class="badge badge-danger">Exceeded (${Math.abs(c.tfl_days_remaining)}d)</span>`
+                        : c.nearing_tfl
+                        ? `<span class="badge badge-warn">${c.tfl_days_remaining}d left</span>`
+                        : `<span class="badge badge-neutral">${c.tfl_days_remaining}d</span>`
+                    }</td>
+                    <td>
+                      <select class="inline-select clm-edit" data-cid="${escapeHtml(c.claim_id)}" data-field="worked_by" ${!canEdit ? "disabled" : ""}>
+                        <option value="">Unassigned</option>
+                        ${["Priya Nair", "Liam Carter", "Sofia Alvarez", "Noah Jenkins", "Ananya Sharma", "Ethan Brooks", "Chloe Bennett", "Marcus Wright"]
+                          .map((w) => `<option value="${w}" ${c.worked_by === w ? "selected" : ""}>${w}</option>`)
+                          .join("")}
+                      </select>
+                    </td>
+                    <td>
+                      <select class="inline-select clm-edit" data-cid="${escapeHtml(c.claim_id)}" data-field="inventory_status" ${!canEdit ? "disabled" : ""}>
+                        ${(state.options?.inventory_statuses || [])
+                          .map((s) => `<option value="${s}" ${c.inventory_status === s ? "selected" : ""}>${s}</option>`)
+                          .join("")}
+                      </select>
+                    </td>
+                    <td>
+                      <select class="inline-select clm-edit" data-cid="${escapeHtml(c.claim_id)}" data-field="action_code" ${!canEdit ? "disabled" : ""}>
+                        ${(state.options?.action_codes || [])
+                          .map((a) => `<option value="${a}" ${c.action_code === a ? "selected" : ""}>${a}</option>`)
+                          .join("")}
+                      </select>
+                    </td>
+                    <td style="max-width:220px;font-size:11.5px;color:#334155"><strong>${escapeHtml(c.ai_action_code)}:</strong> ${escapeHtml(c.ai_recommendation)}</td>
+                    <td>
+                      <button class="btn btn-sm btn-outline act-ai-esc" data-claim='${escapeHtml(JSON.stringify({ client_id: c.client_id, client_name: c.client_name, payer: c.payer, claim_id: c.claim_id, balance: c.claim_balance, status_code: c.status_code, tfl_days: c.tfl_days_remaining, nearing_tfl: c.nearing_tfl, exceeding_tfl: c.exceeding_tfl }))}'>Escalate</button>
+                    </td>
+                  </tr>`
+                    )
+                    .join("")
+                : `<tr><td colspan="12" style="text-align:center;color:#64748b;padding:24px">No claims in ${escapeHtml(tabKey)} bucket matching current filters.</td></tr>`
+            }
+          </tbody>
+        </table>
+      </div>
+    </div>
+  `;
+
+  root.querySelectorAll("[data-pqtab]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.pqTab = btn.dataset.pqtab;
+      renderPriorityWorkQueue(root);
+    });
+  });
+  root.querySelectorAll(".clm-edit").forEach((sel) => {
+    sel.addEventListener("change", async () => {
+      try {
+        await apiFetch(`/api/claims/${encodeURIComponent(sel.dataset.cid)}`, {
+          method: "PATCH",
+          body: { [sel.dataset.field]: sel.value },
+        });
+        showToast(`Updated ${sel.dataset.cid}`, "success");
+      } catch (err) {
+        showToast(err.message, "error");
+      }
+    });
+  });
+  root.querySelectorAll(".act-ai-esc").forEach((btn) => {
+    btn.addEventListener("click", () => openAiEscalationModal(JSON.parse(btn.dataset.claim)));
+  });
 }
 
 /* ==================== 3, 4, 5. CLAIMS WORKQUEUES (HIGH DOLLAR / NO TOUCH / NEARING TFL) ==================== */
@@ -971,16 +1173,20 @@ async function renderEscalations(root) {
   );
 }
 
-/* ==================== 11. AGING UPLOAD ==================== */
+/* ==================== 11. AGING UPLOAD & WEEKLY COMPARISON ==================== */
 async function renderAgingUpload(root) {
-  const data = await apiFetch("/api/aging-uploads");
+  const [data, initialComp] = await Promise.all([
+    apiFetch("/api/aging-uploads"),
+    apiFetch(`/api/aging-uploads/compare${state.compareClientId ? `?client_id=${state.compareClientId}` : ""}`),
+  ]);
   const canUpload = hasPerm("upload_aging");
+  const canCreateClient = hasPerm("manage_clients");
 
   root.innerHTML = `
     <section class="grid-12-7-5">
       <div class="card">
         <div class="card-header">
-          <div><h3 class="card-title">Upload Aging Report (CSV / TSV / Excel .xlsx)</h3><div class="card-subtitle">Upserts claims and immediately refreshes dashboards &amp; AI recommendations</div></div>
+          <div><h3 class="card-title">Upload Weekly Aging Report (CSV / TSV / Excel .xlsx)</h3><div class="card-subtitle">Upserts claims, snapshots weekly inventory, and compares closed 90+ vs &lt;90 claims</div></div>
           <button class="btn btn-sm btn-outline" id="dl-sample-csv">Download Sample CSV Template</button>
         </div>
         ${
@@ -990,17 +1196,20 @@ async function renderAgingUpload(root) {
             <strong>PHI Guard Active:</strong> This portal does not collect or store Patient Names, DOB, SSN, MRN, Member/Subscriber IDs, or patient contact details. Any patient PHI columns present in uploaded files are automatically stripped before ingestion.
           </div>
           <div style="margin-bottom:12px">
-            <label style="font-size:12px;font-weight:600;color:#475569">Default Client (used if file omits Client column)</label>
+            <div style="display:flex;justify-content:space-between;align-items:center">
+              <label style="font-size:12px;font-weight:600;color:#475569">Select Client for Weekly Upload (or auto-detect from file)</label>
+              ${canCreateClient ? `<button type="button" class="btn btn-sm btn-ghost" id="upload-new-client-btn">+ Create New Client</button>` : ""}
+            </div>
             <select id="upload-client-id" class="input" style="margin-top:4px">
               <option value="">Auto-detect from file Client / Client Code column</option>
-              ${(state.options?.clients || []).map((c) => `<option value="${c.id}">${escapeHtml(c.client_code)} — ${escapeHtml(c.client_name)}</option>`).join("")}
+              ${(state.options?.clients || []).map((c) => `<option value="${c.id}" ${String(state.compareClientId || "") === String(c.id) ? "selected" : ""}>${escapeHtml(c.client_code)} — ${escapeHtml(c.client_name)}</option>`).join("")}
             </select>
           </div>
           <div class="dropzone" id="dropzone">
             <input type="file" id="aging-file-input" accept=".csv,.tsv,.xlsx" class="hidden" />
             <div style="font-size:28px;margin-bottom:6px">&#8679;</div>
-            <strong>Click to select or drag &amp; drop Aging Report (.csv, .tsv, .xlsx)</strong>
-            <div style="font-size:12px;color:#64748b;margin-top:4px">Supports Claim ID, Payer, Aging Days, Aging Bucket, Claim Balance, Worked By, Priority, Inventory Status, Action Code, Status Code, Nearing TFL, Exceeding TFL</div>
+            <strong>Click to select or drag &amp; drop Weekly Aging Report (.csv, .tsv, .xlsx)</strong>
+            <div style="font-size:12px;color:#64748b;margin-top:4px">Supports Claim ID, Payer, DOS, Aging Days, Aging Bucket, Claim Balance, Worked By, Priority, Inventory Status, Action Code, Status Code, Nearing TFL, Exceeding TFL</div>
           </div>
           <div id="upload-result-box" style="margin-top:12px"></div>
         `
@@ -1023,6 +1232,25 @@ async function renderAgingUpload(root) {
           <strong>Auto-Stripped Patient PHI Columns:</strong> Patient Name, DOB, SSN, MRN, Member/Subscriber ID, Address, Phone, Email, Guarantor, and Admit/Discharge Dates.
         </div>
       </div>
+    </section>
+
+    <!-- Weekly Aging Comparison Section -->
+    <section class="card" id="weekly-compare-card">
+      <div class="card-header">
+        <div>
+          <h3 class="card-title">Weekly Aging Comparison (Recent File vs. Previous File)</h3>
+          <div class="card-subtitle">Tracks claims closed in the 90+ aging bucket vs. less than 90 (&lt;90) aging bucket per client</div>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+          <select id="cmp-client-id" class="inline-select">
+            ${(state.options?.clients || []).map((c) => `<option value="${c.id}" ${Number(initialComp.client_id) === Number(c.id) ? "selected" : ""}>${escapeHtml(c.client_code)} — ${escapeHtml(c.client_name)}</option>`).join("")}
+          </select>
+          <select id="cmp-curr-batch" class="inline-select"></select>
+          <span style="font-size:12px;color:#64748b">vs</span>
+          <select id="cmp-prev-batch" class="inline-select"></select>
+        </div>
+      </div>
+      <div id="weekly-compare-body"></div>
     </section>
 
     <section class="card">
@@ -1052,6 +1280,31 @@ async function renderAgingUpload(root) {
       </div>
     </section>
   `;
+
+  if (state.lastUploadSummary) {
+    renderUploadResultBanner(state.lastUploadSummary);
+  }
+  renderWeeklyComparePanel(initialComp);
+
+  const refreshComparison = async () => {
+    const cid = document.getElementById("cmp-client-id").value;
+    const currId = document.getElementById("cmp-curr-batch").value;
+    const prevId = document.getElementById("cmp-prev-batch").value;
+    state.compareClientId = cid;
+    const comp = await apiFetch(
+      `/api/aging-uploads/compare${buildQuery({ client_id: cid, current_batch_id: currId, previous_batch_id: prevId })}`
+    );
+    renderWeeklyComparePanel(comp);
+  };
+
+  document.getElementById("cmp-client-id").addEventListener("change", async () => {
+    state.compareClientId = document.getElementById("cmp-client-id").value;
+    const comp = await apiFetch(`/api/aging-uploads/compare?client_id=${state.compareClientId}`);
+    renderWeeklyComparePanel(comp);
+  });
+  document.getElementById("cmp-curr-batch").addEventListener("change", refreshComparison);
+  document.getElementById("cmp-prev-batch").addEventListener("change", refreshComparison);
+  document.getElementById("upload-new-client-btn")?.addEventListener("click", openNewClientModal);
 
   document.getElementById("dl-sample-csv")?.addEventListener("click", () => {
     const csv = [
@@ -1089,6 +1342,128 @@ async function renderAgingUpload(root) {
   }
 }
 
+function renderUploadResultBanner(res) {
+  const box = document.getElementById("upload-result-box");
+  if (!box) return;
+  const comp = res.comparison;
+  const compLine = comp?.available
+    ? `<div style="margin-top:6px"><strong>Weekly Comparison (${escapeHtml(comp.client_name)}):</strong> Closed in <strong>90+</strong>: <strong>${comp.closed_90_plus.count}</strong> (${fmtCurrency(comp.closed_90_plus.amount)}) &bull; Closed in <strong>&lt;90</strong>: <strong>${comp.closed_under_90.count}</strong> (${fmtCurrency(comp.closed_under_90.amount)})</div>`
+    : "";
+  box.innerHTML = `
+    <div style="background:#eff6ff;border:1px solid #bfdbfe;color:#1e3a8a;padding:10px 12px;border-radius:8px;font-size:12.5px">
+      <strong>Imported ${escapeHtml(res.file_name)} (${escapeHtml(res.batch_code)}):</strong>
+      ${res.inserted_rows} inserted, ${res.updated_rows} updated &bull; Total AR ${fmtCurrency(res.total_ar_amount)} &bull; 90+ AR ${fmtCurrency(res.ar_90_plus_amount)}
+      ${res.phi_columns_stripped?.length ? `<div><strong>PHI Guard stripped:</strong> ${escapeHtml(res.phi_columns_stripped.join(", "))}</div>` : ""}
+      ${compLine}
+    </div>
+  `;
+}
+
+function renderWeeklyComparePanel(comp) {
+  const currSel = document.getElementById("cmp-curr-batch");
+  const prevSel = document.getElementById("cmp-prev-batch");
+  const body = document.getElementById("weekly-compare-body");
+  if (!currSel || !prevSel || !body) return;
+
+  const batches = comp.batches || [];
+  currSel.innerHTML = batches.length
+    ? batches.map((b) => `<option value="${b.id}" ${comp.current_batch?.id === b.id ? "selected" : ""}>Recent: ${escapeHtml(b.batch_code)} (${escapeHtml(b.file_name)})</option>`).join("")
+    : `<option value="">No uploads yet</option>`;
+  prevSel.innerHTML = batches.length
+    ? batches.map((b) => `<option value="${b.id}" ${comp.previous_batch?.id === b.id ? "selected" : ""}>Previous: ${escapeHtml(b.batch_code)} (${escapeHtml(b.file_name)})</option>`).join("")
+    : `<option value="">No previous upload</option>`;
+
+  if (!comp.available) {
+    body.innerHTML = `<div style="padding:14px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:10px;color:#475569;font-size:13px">
+      ${escapeHtml(comp.reason || "Upload at least 2 weekly aging files for this client to compare closed claims across 90+ and <90 buckets.")}
+    </div>`;
+    return;
+  }
+
+  const c90 = comp.closed_90_plus;
+  const cu90 = comp.closed_under_90;
+  body.innerHTML = `
+    <div style="display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin-bottom:14px">
+      <div class="kpi-card status-success" style="cursor:default">
+        <div class="kpi-label">Closed in 90+ Bucket</div>
+        <div class="kpi-value num">${c90.count} claims</div>
+        <div class="kpi-sub">${fmtCurrency(c90.amount)} resolved from 90+</div>
+      </div>
+      <div class="kpi-card status-ai" style="cursor:default">
+        <div class="kpi-label">Closed in &lt;90 Bucket</div>
+        <div class="kpi-value num">${cu90.count} claims</div>
+        <div class="kpi-sub">${fmtCurrency(cu90.amount)} resolved &lt;90 days</div>
+      </div>
+      <div class="kpi-card" style="cursor:default">
+        <div class="kpi-label">Total Closed Claims</div>
+        <div class="kpi-value num">${comp.total_closed_count} claims</div>
+        <div class="kpi-sub">${fmtCurrency(comp.total_closed_amount)} total closed</div>
+      </div>
+      <div class="kpi-card ${comp.current_batch.pct_90_plus <= comp.previous_batch.pct_90_plus ? "status-success" : "status-warn"}" style="cursor:default">
+        <div class="kpi-label">90+ AR % Shift</div>
+        <div class="kpi-value num">${comp.previous_batch.pct_90_plus}% &rarr; ${comp.current_batch.pct_90_plus}%</div>
+        <div class="kpi-sub">New 90+: ${comp.new_claims_90_plus_count} &bull; Rolled to 90+: ${comp.rolled_into_90_plus_count}</div>
+      </div>
+    </div>
+
+    <div class="grid-2">
+      <div>
+        <h4 style="margin:0 0 8px;font-size:13.5px">Closed Claims — 90+ Aging Bucket (${c90.count})</h4>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Claim ID</th><th>Payer</th><th>Prior Age / Bucket</th><th>Closed Balance</th><th>Reason</th></tr></thead>
+            <tbody>
+              ${
+                c90.claims.length
+                  ? c90.claims
+                      .map(
+                        (x) => `
+                    <tr>
+                      <td><strong>${escapeHtml(x.claim_id)}</strong></td>
+                      <td>${escapeHtml(x.payer)}</td>
+                      <td class="num">${x.prev_aging_days}d <span class="badge badge-danger">${escapeHtml(x.prev_bucket)}</span></td>
+                      <td class="num" style="color:#059669;font-weight:700">${fmtCurrency(x.prev_balance)}</td>
+                      <td style="font-size:11.5px;color:#475569">${escapeHtml(x.close_reason)}</td>
+                    </tr>`
+                      )
+                      .join("")
+                  : `<tr><td colspan="5" style="color:#64748b">No closed 90+ claims between these two files.</td></tr>`
+              }
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div>
+        <h4 style="margin:0 0 8px;font-size:13.5px">Closed Claims — Less Than 90 (&lt;90) Bucket (${cu90.count})</h4>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Claim ID</th><th>Payer</th><th>Prior Age / Bucket</th><th>Closed Balance</th><th>Reason</th></tr></thead>
+            <tbody>
+              ${
+                cu90.claims.length
+                  ? cu90.claims
+                      .map(
+                        (x) => `
+                    <tr>
+                      <td><strong>${escapeHtml(x.claim_id)}</strong></td>
+                      <td>${escapeHtml(x.payer)}</td>
+                      <td class="num">${x.prev_aging_days}d <span class="badge badge-info">${escapeHtml(x.prev_bucket)}</span></td>
+                      <td class="num" style="color:#059669;font-weight:700">${fmtCurrency(x.prev_balance)}</td>
+                      <td style="font-size:11.5px;color:#475569">${escapeHtml(x.close_reason)}</td>
+                    </tr>`
+                      )
+                      .join("")
+                  : `<tr><td colspan="5" style="color:#64748b">No closed &lt;90 claims between these two files.</td></tr>`
+              }
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
 async function handleUploadFile(file) {
   const box = document.getElementById("upload-result-box");
   box.innerHTML = `<span class="badge badge-info">Uploading &amp; parsing ${escapeHtml(file.name)}...</span>`;
@@ -1107,6 +1482,8 @@ async function handleUploadFile(file) {
         client_id: clientId || null,
       },
     });
+    state.lastUploadSummary = res;
+    if (clientId) state.compareClientId = clientId;
     const strippedMsg = res.phi_columns_stripped?.length
       ? ` (PHI Guard stripped: ${res.phi_columns_stripped.join(", ")})`
       : "";
@@ -1134,7 +1511,7 @@ async function renderClients(root) {
       </div>
       <div class="table-wrap">
         <table>
-          <thead><tr><th>Code</th><th>Client Name</th><th>Specialty</th><th>Region</th><th>Ops Manager</th><th>Supervisor</th><th>High Dollar</th><th>Total AR</th><th>90+ %</th><th>Status</th></tr></thead>
+          <thead><tr><th>Code</th><th>Client Name</th><th>Specialty</th><th>Region</th><th>Ops Manager</th><th>Supervisor</th><th>High Dollar</th><th>Total AR</th><th>90+ %</th><th>Status</th>${canManage ? "<th>Actions</th>" : ""}</tr></thead>
           <tbody id="clt-tbody"></tbody>
         </table>
       </div>
@@ -1158,13 +1535,94 @@ async function renderClients(root) {
         <td class="num">${fmtCurrency(c.total_ar)}</td>
         <td><span class="badge ${c.pct_90_plus <= 5 ? "badge-success" : c.pct_90_plus <= 7.5 ? "badge-warn" : "badge-danger"} num">${c.pct_90_plus}%</span></td>
         <td><span class="badge badge-info">${escapeHtml(c.status)}</span></td>
+        ${canManage ? `<td><button class="btn btn-sm btn-outline edit-clt-btn" data-clt='${escapeHtml(JSON.stringify(c))}'>Edit</button></td>` : ""}
       </tr>`
       )
       .join("");
+    document.querySelectorAll(".edit-clt-btn").forEach((b) =>
+      b.addEventListener("click", () => openEditClientModal(JSON.parse(b.dataset.clt)))
+    );
   };
   draw();
   document.getElementById("clt-search").addEventListener("input", draw);
   document.getElementById("new-client-btn")?.addEventListener("click", openNewClientModal);
+}
+
+/* ==================== 13. USER MANAGEMENT ==================== */
+async function renderUsers(root) {
+  const data = await apiFetch("/api/users");
+  const roles = ["Administrator", "Operations Manager", "Supervisor", "AR Analyst", "Leadership"];
+  root.innerHTML = `
+    <div class="card">
+      <div class="card-header">
+        <div><h3 class="card-title">User Management (${data.users.length} Users)</h3><div class="card-subtitle">Create users, assign RBAC roles, and manage portal access</div></div>
+        <button class="btn btn-primary" id="new-user-btn">+ Add User</button>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Full Name</th><th>Username</th><th>Email</th><th>Role</th><th>Assigned Clients</th><th>Last Login</th><th>Status</th><th>Actions</th></tr></thead>
+          <tbody>
+            ${data.users
+              .map(
+                (u) => `
+              <tr>
+                <td><strong>${escapeHtml(u.full_name)}</strong></td>
+                <td><code>${escapeHtml(u.username)}</code></td>
+                <td>${escapeHtml(u.email)}</td>
+                <td>
+                  <select class="inline-select usr-role" data-uid="${u.id}">
+                    ${roles.map((r) => `<option value="${r}" ${u.role === r ? "selected" : ""}>${r}</option>`).join("")}
+                  </select>
+                </td>
+                <td>${escapeHtml(u.assigned_clients)}</td>
+                <td class="num">${escapeHtml(u.last_login_at || "Never")}</td>
+                <td>
+                  <select class="inline-select usr-active" data-uid="${u.id}">
+                    <option value="1" ${u.is_active ? "selected" : ""}>Active</option>
+                    <option value="0" ${!u.is_active ? "selected" : ""}>Inactive</option>
+                  </select>
+                </td>
+                <td><button class="btn btn-sm btn-outline reset-pw-btn" data-uid="${u.id}" data-uname="${escapeHtml(u.username)}">Reset Password</button></td>
+              </tr>`
+              )
+              .join("")}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  `;
+
+  document.getElementById("new-user-btn").addEventListener("click", openNewUserModal);
+  root.querySelectorAll(".usr-role").forEach((sel) =>
+    sel.addEventListener("change", async () => {
+      await apiFetch(`/api/users/${sel.dataset.uid}`, { method: "PATCH", body: { role: sel.value } });
+      showToast("User role updated", "success");
+    })
+  );
+  root.querySelectorAll(".usr-active").forEach((sel) =>
+    sel.addEventListener("change", async () => {
+      await apiFetch(`/api/users/${sel.dataset.uid}`, { method: "PATCH", body: { is_active: Number(sel.value) } });
+      showToast("User status updated", "success");
+    })
+  );
+  root.querySelectorAll(".reset-pw-btn").forEach((btn) =>
+    btn.addEventListener("click", () => {
+      openModal(
+        `Reset Password — ${btn.dataset.uname}`,
+        `<form id="frm-reset-pw" class="form-grid">
+          <div class="form-group full"><label>New Password (min 6 chars)</label><input name="password" type="password" minlength="6" required/></div>
+          <div class="form-group full"><button class="btn btn-primary" type="submit">Update Password</button></div>
+        </form>`
+      );
+      document.getElementById("frm-reset-pw").addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const fd = Object.fromEntries(new FormData(e.target).entries());
+        await apiFetch(`/api/users/${btn.dataset.uid}`, { method: "PATCH", body: { password: fd.password } });
+        closeModal();
+        showToast("Password updated", "success");
+      });
+    })
+  );
 }
 
 /* ==================== AUDIT TRAIL ==================== */
@@ -1223,6 +1681,8 @@ function openNewClientModal() {
       <div class="form-group"><label>Specialty</label><input name="specialty" value="Multi-Specialty"/></div>
       <div class="form-group"><label>Region</label><input name="region" value="Southwest"/></div>
       <div class="form-group"><label>Ops Manager</label><input name="ops_manager" value="Maya Patel"/></div>
+      <div class="form-group"><label>Supervisor</label><input name="supervisor" value="Derek Vance"/></div>
+      <div class="form-group"><label>Target 90+ %</label><input name="target_90_pct" type="number" step="0.1" value="5.0"/></div>
       <div class="form-group"><label>High Dollar Threshold ($)</label><input name="high_dollar_threshold" type="number" value="5000"/></div>
       <div class="form-group full"><button class="btn btn-primary" type="submit">Create Client</button></div>
     </form>`
@@ -1230,11 +1690,65 @@ function openNewClientModal() {
   document.getElementById("frm-client").addEventListener("submit", async (e) => {
     e.preventDefault();
     const fd = Object.fromEntries(new FormData(e.target).entries());
-    await apiFetch("/api/clients", { method: "POST", body: fd });
+    const created = await apiFetch("/api/clients", { method: "POST", body: fd });
+    if (created?.id) state.compareClientId = created.id;
     closeModal();
     await loadFilterOptions();
     showToast("Client added to Client Master", "success");
     renderCurrentView();
+  });
+}
+
+function openEditClientModal(c) {
+  openModal(
+    `Edit Client — ${c.client_code}`,
+    `<form id="frm-edit-client" class="form-grid">
+      <div class="form-group full"><label>Client Name</label><input name="client_name" value="${escapeHtml(c.client_name)}" required/></div>
+      <div class="form-group"><label>Specialty</label><input name="specialty" value="${escapeHtml(c.specialty)}"/></div>
+      <div class="form-group"><label>Region</label><input name="region" value="${escapeHtml(c.region)}"/></div>
+      <div class="form-group"><label>Ops Manager</label><input name="ops_manager" value="${escapeHtml(c.ops_manager)}"/></div>
+      <div class="form-group"><label>Supervisor</label><input name="supervisor" value="${escapeHtml(c.supervisor)}"/></div>
+      <div class="form-group"><label>Target 90+ %</label><input name="target_90_pct" type="number" step="0.1" value="${c.target_90_pct}"/></div>
+      <div class="form-group"><label>High Dollar Threshold ($)</label><input name="high_dollar_threshold" type="number" value="${c.high_dollar_threshold}"/></div>
+      <div class="form-group full"><label>Status</label><select name="status"><option ${c.status === "Active" ? "selected" : ""}>Active</option><option ${c.status === "Onboarding" ? "selected" : ""}>Onboarding</option><option ${c.status === "Inactive" ? "selected" : ""}>Inactive</option></select></div>
+      <div class="form-group full"><button class="btn btn-primary" type="submit">Save Changes</button></div>
+    </form>`
+  );
+  document.getElementById("frm-edit-client").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const fd = Object.fromEntries(new FormData(e.target).entries());
+    await apiFetch(`/api/clients/${c.id}`, { method: "PATCH", body: fd });
+    closeModal();
+    await loadFilterOptions();
+    showToast("Client updated", "success");
+    renderCurrentView();
+  });
+}
+
+function openNewUserModal() {
+  openModal(
+    "Add New Portal User",
+    `<form id="frm-user" class="form-grid">
+      <div class="form-group"><label>Full Name</label><input name="full_name" placeholder="Jane Doe" required/></div>
+      <div class="form-group"><label>Username</label><input name="username" placeholder="ar.jane" required/></div>
+      <div class="form-group full"><label>Email</label><input name="email" type="email" placeholder="jane.doe@imagnumhealth.com" required/></div>
+      <div class="form-group"><label>Role</label><select name="role"><option>AR Analyst</option><option>Supervisor</option><option>Operations Manager</option><option>Leadership</option><option>Administrator</option></select></div>
+      <div class="form-group"><label>Temporary Password</label><input name="password" type="password" minlength="6" placeholder="Min 6 characters" required/></div>
+      <div class="form-group full"><label>Assigned Clients</label><input name="assigned_clients" value="ALL" placeholder="ALL or CLT-001,CLT-002"/></div>
+      <div class="form-group full"><button class="btn btn-primary" type="submit">Create User</button></div>
+    </form>`
+  );
+  document.getElementById("frm-user").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    try {
+      const fd = Object.fromEntries(new FormData(e.target).entries());
+      await apiFetch("/api/users", { method: "POST", body: fd });
+      closeModal();
+      showToast("User created successfully", "success");
+      renderCurrentView();
+    } catch (err) {
+      showToast(err.message, "error");
+    }
   });
 }
 
@@ -1392,8 +1906,10 @@ async function sendAiQuery(question) {
 
 async function downloadExport(endpoint) {
   const q = buildQuery(state.filters);
+  const hdrs = { "X-Role": state.role, "X-Actor": state.actor };
+  if (state.token) hdrs["Authorization"] = `Bearer ${state.token}`;
   const res = await fetch(`${endpoint}${q}`, {
-    headers: { "X-Role": state.role, "X-Actor": state.actor },
+    headers: hdrs,
   });
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));

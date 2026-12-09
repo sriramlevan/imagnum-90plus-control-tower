@@ -80,6 +80,12 @@ class ControlTowerHandler(BaseHTTPRequestHandler):
         else:
             self.send_error(404)
 
+    def do_DELETE(self) -> None:  # noqa: N802
+        if self.path.startswith("/api/"):
+            self._handle_api("DELETE")
+        else:
+            self.send_error(404)
+
 
 def bootstrap_db() -> None:
     with get_conn() as conn:

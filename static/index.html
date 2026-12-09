@@ -1,0 +1,233 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>iMagnum 90+ AR Control Tower | Healthcare RCM Command Center</title>
+  <link rel="stylesheet" href="/css/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Sidebar Navigation -->
+    <aside class="sidebar" id="sidebar">
+      <div class="brand">
+        <div class="brand-mark">
+          <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
+            <path d="M12 2L2 7l10 5 10-5-10-5z"/>
+            <path d="M2 17l10 5 10-5"/>
+            <path d="M2 12l10 5 10-5"/>
+          </svg>
+        </div>
+        <div>
+          <div class="brand-title">iMagnum 90+</div>
+          <div class="brand-sub">AR Control Tower</div>
+        </div>
+      </div>
+
+      <div class="target-pill">
+        <span class="dot-pulse"></span>
+        <span>Target Mission: <strong>&le; 5.0%</strong> 90+ AR</span>
+      </div>
+
+      <nav class="nav-groups">
+        <div class="nav-label">Command &amp; Analytics</div>
+        <button class="nav-item active" data-view="dashboard">
+          <span class="nav-icon">&#9635;</span> Executive Dashboard
+        </button>
+        <button class="nav-item" data-view="leadership">
+          <span class="nav-icon">&#9733;</span> Leadership Dashboard
+          <span class="nav-badge" id="nav-client-count">105</span>
+        </button>
+
+        <div class="nav-label">Priority Workqueues</div>
+        <button class="nav-item" data-view="high_dollar">
+          <span class="nav-icon">&#36;</span> High Dollar Inventory
+          <span class="nav-badge warn" id="nav-hd-count">-</span>
+        </button>
+        <button class="nav-item" data-view="no_touch">
+          <span class="nav-icon">&#9888;</span> No Touch Inventory
+          <span class="nav-badge warn" id="nav-nt-count">-</span>
+        </button>
+        <button class="nav-item" data-view="nearing_tfl">
+          <span class="nav-icon">&#9201;</span> Nearing TFL Dashboard
+          <span class="nav-badge danger" id="nav-tfl-count">-</span>
+        </button>
+
+        <div class="nav-label">Governance &amp; Resolution</div>
+        <button class="nav-item" data-view="findings">
+          <span class="nav-icon">&#9873;</span> Findings Management
+        </button>
+        <button class="nav-item" data-view="rcas">
+          <span class="nav-icon">&#9881;</span> RCA Management
+        </button>
+        <button class="nav-item" data-view="actions">
+          <span class="nav-icon">&#10003;</span> Action Tracker
+        </button>
+        <button class="nav-item" data-view="recoveries">
+          <span class="nav-icon">&#8599;</span> Recovery Tracker
+        </button>
+        <button class="nav-item" data-view="escalations">
+          <span class="nav-icon">&#9993;</span> Email Escalations
+        </button>
+
+        <div class="nav-label">Data &amp; Administration</div>
+        <button class="nav-item" data-view="aging_upload">
+          <span class="nav-icon">&#8679;</span> Aging Upload
+        </button>
+        <button class="nav-item" data-view="clients">
+          <span class="nav-icon">&#9783;</span> Client Master
+        </button>
+        <button class="nav-item" data-view="audit" id="nav-audit-btn">
+          <span class="nav-icon">&#128220;</span> Audit Trail
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="rbac-card">
+          <div class="rbac-label">Active RBAC Role</div>
+          <select id="role-switcher" class="role-select">
+            <option value="Administrator">Administrator</option>
+            <option value="Operations Manager">Operations Manager</option>
+            <option value="Supervisor">Supervisor</option>
+            <option value="AR Analyst">AR Analyst</option>
+            <option value="Leadership">Leadership</option>
+          </select>
+          <div class="rbac-actor" id="actor-display">Actor: Sriram Levan</div>
+        </div>
+      </div>
+    </aside>
+
+    <!-- Main Workspace -->
+    <div class="main-area">
+      <!-- Top Header -->
+      <header class="topbar">
+        <div class="topbar-left">
+          <button class="mobile-menu-btn" id="mobile-menu-btn" aria-label="Menu">&#9776;</button>
+          <div>
+            <h1 id="page-title">Executive Dashboard</h1>
+            <div class="page-subtitle" id="page-subtitle">Real-time multi-client 90+ AR command &amp; AI path-to-5% intelligence</div>
+          </div>
+        </div>
+        <div class="topbar-actions">
+          <button class="btn btn-ai" id="open-ai-copilot-btn">
+            <span class="sparkle">&#10024;</span> Ask AI Copilot
+          </button>
+          <div class="export-group">
+            <button class="btn btn-outline" id="export-xlsx-btn" title="Download Multi-Sheet Excel (.xlsx)">Excel (.xlsx)</button>
+            <button class="btn btn-outline" id="export-csv-btn" title="Download Filtered Claims CSV">CSV</button>
+            <button class="btn btn-primary" id="export-pdf-btn" title="Open Printable Executive PDF Report">PDF Report</button>
+          </div>
+        </div>
+      </header>
+
+      <!-- Global 10-Filter Bar -->
+      <section class="filter-bar" id="global-filter-bar">
+        <div class="filter-bar-head">
+          <div class="filter-title">
+            <strong>Global Control Tower Filters</strong>
+            <span class="filter-active-badge" id="active-filter-count">0 active</span>
+          </div>
+          <div class="filter-controls-right">
+            <input type="text" id="filter-search" class="filter-search" placeholder="Search Claim ID, Client, Payer, Status..." />
+            <button class="btn btn-sm btn-ghost" id="toggle-filters-btn">More Filters &#9662;</button>
+            <button class="btn btn-sm btn-ghost" id="reset-filters-btn">Reset</button>
+          </div>
+        </div>
+        <div class="filter-grid" id="filter-grid">
+          <div class="filter-field">
+            <label>Client</label>
+            <select id="f-client_id"><option value="">All Clients (105)</option></select>
+          </div>
+          <div class="filter-field">
+            <label>Payer</label>
+            <select id="f-payer"><option value="">All Payers</option></select>
+          </div>
+          <div class="filter-field">
+            <label>Aging Bucket</label>
+            <select id="f-aging_bucket">
+              <option value="">All Buckets</option>
+              <option value="90+">All 90+ AR</option>
+            </select>
+          </div>
+          <div class="filter-field">
+            <label>Inventory Status</label>
+            <select id="f-inventory_status"><option value="">All Statuses</option></select>
+          </div>
+          <div class="filter-field">
+            <label>Priority</label>
+            <select id="f-priority"><option value="">All Priorities</option></select>
+          </div>
+          <div class="filter-field extra-filter hidden">
+            <label>Provider</label>
+            <select id="f-provider"><option value="">All Providers</option></select>
+          </div>
+          <div class="filter-field extra-filter hidden">
+            <label>Location</label>
+            <select id="f-location"><option value="">All Locations</option></select>
+          </div>
+          <div class="filter-field extra-filter hidden">
+            <label>Collector (Worked By)</label>
+            <select id="f-collector"><option value="">All Collectors</option></select>
+          </div>
+          <div class="filter-field extra-filter hidden">
+            <label>Status Code</label>
+            <select id="f-status_code"><option value="">All Status Codes</option></select>
+          </div>
+          <div class="filter-field extra-filter hidden">
+            <label>Action Code</label>
+            <select id="f-action_code"><option value="">All Action Codes</option></select>
+          </div>
+        </div>
+      </section>
+
+      <!-- Dynamic Content Mount -->
+      <main class="content-area" id="app-content">
+        <div class="loading-state">Loading Control Tower intelligence...</div>
+      </main>
+    </div>
+  </div>
+
+  <!-- AI Copilot Slide-over Drawer -->
+  <aside class="ai-drawer" id="ai-drawer">
+    <div class="ai-drawer-header">
+      <div>
+        <div class="ai-drawer-title">&#10024; Control Tower AI Copilot</div>
+        <div class="ai-drawer-sub">Grounded in live SQLite AR inventory &amp; TFL risk</div>
+      </div>
+      <button class="btn-icon" id="close-ai-drawer">&#10005;</button>
+    </div>
+    <div class="ai-quick-prompts">
+      <button class="chip-btn" data-prompt="How do we reach <5% 90+ AR?">Path to &lt;5%</button>
+      <button class="chip-btn" data-prompt="Which clients are above 5%?">Clients &gt;5%</button>
+      <button class="chip-btn" data-prompt="Show top TFL risks">Top TFL Risks</button>
+      <button class="chip-btn" data-prompt="Show priority No Touch claims">No Touch Triage</button>
+      <button class="chip-btn" data-prompt="Draft escalation email for top risk claim">Draft Escalation</button>
+    </div>
+    <div class="ai-chat-log" id="ai-chat-log">
+      <div class="ai-msg bot">
+        Hello! I analyze live claims, payer denials, TFL windows, and client gaps to help reduce 90+ AR below 5%. Ask me anything or pick a quick prompt above.
+      </div>
+    </div>
+    <form class="ai-chat-form" id="ai-chat-form">
+      <input type="text" id="ai-chat-input" placeholder="Ask about clients >5%, TFL alerts, escalations..." required />
+      <button type="submit" class="btn btn-ai">Send</button>
+    </form>
+  </aside>
+
+  <!-- Generic Modal -->
+  <div class="modal-backdrop hidden" id="modal-backdrop">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3 id="modal-title">Modal</h3>
+        <button class="btn-icon" id="modal-close-btn">&#10005;</button>
+      </div>
+      <div class="modal-body" id="modal-body"></div>
+    </div>
+  </div>
+
+  <!-- Toast Notification -->
+  <div class="toast-container" id="toast-container"></div>
+
+  <script type="module" src="/js/app.js"></script>
+</body>
+</html>

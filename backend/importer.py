@@ -11,7 +11,7 @@ import zipfile
 from datetime import date, datetime, timedelta
 from typing import Any, Dict, List, Optional, Tuple
 
-from backend.db import bucket_from_days, log_audit
+from backend.db import bucket_from_days, log_audit, sync_current_month_trend
 
 HEADER_ALIASES: Dict[str, str] = {
     "claimid": "claim_id",
@@ -375,6 +375,7 @@ def import_aging_file(
         batch_code,
         f"File={file_name}; Inserted={inserted}; Updated={updated}; Rejected={rejected}; 90+ AR=${ar_90_plus:,.2f}",
     )
+    sync_current_month_trend(conn)
 
     phi_stripped = sorted(phi_stripped_set)
     comparison = None

@@ -887,10 +887,46 @@ def seed_database(conn: sqlite3.Connection) -> None:
         log_audit(conn, actor, role, mod, act, ref, det)
 
 
-def build_claim_where(filters: Dict[str, Any]) -> Tuple[str, List[Any]]:
+def sync_current_month_trend(conn: sqlite3.Connection) -> None:
+    """Upsert the current month's trajectory point from live claims & recoveries."""
+    month_label = datetime.now().strftime("%Y-%m")
+    row = conn.execute(
+        """
+        SELECT
+            COALESCE(SUM(claim_balance), 0) AS total_ar,
+            COALESCE(SUM(CASE WHEN aging_days > 90 THEN claim_balance ELSE 0 END), 0) AS ar_90_plus
+        FROM claims
+        WHERE inventory_status != 'Resolved'
+        """
+    ).fetchone()
+    tot = float(row["total_ar"])
+    a90 = float(row["ar_90_plus"])
+    pct = round((a90 / tot * 100.0), 2) if tot > 0 else 0.0
+    rec = float(conn.execute("SELECT COALESCE(SUM(recovered_amount), 0) FROM recoveries").fetchone()[0])
+
+    existing = conn.execute(
+        "SELECT id FROM monthly_trends WHERE month_label = ? AND client_id IS NULL",
+        (month_label,),
+    ).fetchone()
+    if existing:
+        conn.execute(
+            "UPDATE monthly_trends SET total_ar=?, ar_90_plus=?, pct_90_plus=?, recovered_amount=? WHERE id=?",
+            (round(tot, 2), round(a90, 2), pct, round(rec, 2), existing["id"]),
+        )
+    else:
+        conn.execute(
+            "INSERT INTO monthly_trends (month_label, client_id, total_ar, ar_90_plus, pct_90_plus, recovered_amount) VALUES (?, NULL, ?, ?, ?, ?)",
+            (month_label, round(tot, 2), round(a90, 2), pct, round(rec, 2)),
+        )
+
+
+def build_claim_where(filters: Dict[str, Any], include_resolved: bool = False) -> Tuple[str, List[Any]]:
     """Build parameterized WHERE clause supporting all 10 BRD filters + queue/search."""
     clauses = ["1=1"]
     params: List[Any] = []
+
+    if not include_resolved and not filters.get("inventory_status"):
+        clauses.append("c.inventory_status != 'Resolved'")
 
     if filters.get("client_id"):
         clauses.append("c.client_id = ?")

@@ -26,6 +26,7 @@ from backend.db import (
     get_app_env,
     get_conn,
     log_audit,
+    sync_current_month_trend,
 )
 from backend.exporter import (
     build_csv_bytes,
@@ -467,6 +468,15 @@ def handle_api_request(
                     "SELECT DISTINCT CASE WHEN worked_by='' THEN 'Unassigned' ELSE worked_by END AS col FROM claims ORDER BY col"
                 ).fetchall()
             ]
+            active_users = [
+                r[0]
+                for r in conn.execute("SELECT full_name FROM users WHERE is_active = 1 ORDER BY full_name").fetchall()
+            ]
+            claim_workers = [
+                r[0]
+                for r in conn.execute("SELECT DISTINCT worked_by FROM claims WHERE worked_by != '' ORDER BY worked_by").fetchall()
+            ]
+            worked_by_options = sorted(set(active_users) | set(claim_workers))
             st, ct, bd = _json_resp(
                 200,
                 {
@@ -475,6 +485,7 @@ def handle_api_request(
                     "providers": providers,
                     "locations": locations,
                     "collectors": collectors,
+                    "worked_by_options": worked_by_options,
                     "priorities": ["Critical", "High", "Medium", "Low"],
                     "status_codes": STATUS_CODES,
                     "action_codes": ACTION_CODES,
@@ -514,7 +525,7 @@ def handle_api_request(
                     COALESCE(SUM(CASE WHEN c.inventory_status = 'No Touch' OR c.worked_by = '' THEN c.claim_balance ELSE 0 END), 0) AS no_touch_ar,
                     COALESCE(SUM(CASE WHEN c.claim_balance >= cl.high_dollar_threshold AND c.aging_days > 90 THEN c.claim_balance ELSE 0 END), 0) AS high_dollar_90_ar
                 FROM clients cl
-                LEFT JOIN claims c ON c.client_id = cl.id
+                LEFT JOIN claims c ON c.client_id = cl.id AND c.inventory_status != 'Resolved'
                 GROUP BY cl.id
                 ORDER BY ar_90_plus DESC
                 """
@@ -615,7 +626,7 @@ def handle_api_request(
                     COALESCE(SUM(c.claim_balance), 0) AS total_ar,
                     COALESCE(SUM(CASE WHEN c.aging_days > 90 THEN c.claim_balance ELSE 0 END), 0) AS ar_90_plus
                 FROM clients cl
-                LEFT JOIN claims c ON c.client_id = cl.id
+                LEFT JOIN claims c ON c.client_id = cl.id AND c.inventory_status != 'Resolved'
                 GROUP BY cl.id
                 ORDER BY cl.id
                 """
@@ -817,6 +828,7 @@ def handle_api_request(
                 claim_id,
                 f"WorkedBy={worked_by}; Status={inv_status}; Action={action_code}; Priority={priority}",
             )
+            sync_current_month_trend(conn)
             st, ct, bd = _json_resp(200, {"claim_id": claim_id, "status": "updated"})
             return st, ct, bd, extra_headers
 
@@ -845,6 +857,7 @@ def handle_api_request(
                         (worked_by, inv_status, today_str, cid),
                     )
             log_audit(conn, actor, role, "No Touch Inventory", "BULK_ASSIGN", f"{len(claim_ids)} claims", f"Assigned to {worked_by}")
+            sync_current_month_trend(conn)
             st, ct, bd = _json_resp(200, {"updated_count": len(claim_ids), "worked_by": worked_by})
             return st, ct, bd, extra_headers
 
@@ -1182,6 +1195,7 @@ def handle_api_request(
                 ),
             )
             log_audit(conn, actor, role, "Recovery Tracker", "RECOVERY_POSTED", rec_code, f"Recovered=${float(data['recovered_amount']):,.2f}")
+            sync_current_month_trend(conn)
             st, ct, bd = _json_resp(201, {"recovery_code": rec_code})
             return st, ct, bd, extra_headers
 

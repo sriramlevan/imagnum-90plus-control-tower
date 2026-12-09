@@ -21,7 +21,7 @@ const VIEW_META = {
   priority_queue: ["Priority Work Queue", "Segmented claim workqueues across 90+, 31-60, 61-90, and 0-30 aging buckets"],
   high_dollar: ["High Dollar Inventory", "Prioritized high-balance claims with AI recovery probability & next-best-action"],
   no_touch: ["No Touch Inventory", "Unworked & unassigned aged claims with bulk triage & auto-routing"],
-  nearing_tfl: ["Nearing TFL Dashboard", "Timely Filing Limit countdown radar & one-click payer escalation"],
+  nearing_tfl: ["TFL Exceeded and Nearing TFL Dashboard", "Timely Filing Limit exceeded & countdown radar & one-click payer escalation"],
   findings: ["Findings Management", "Track systemic & claim-level audit findings linked to 90+ AR impact"],
   rcas: ["RCA Management", "5-Why Root Cause Analysis, corrective plans & preventive controls"],
   actions: ["Action Tracker", "SLA-governed corrective & appeal tasks across collectors and payers"],

@@ -10,3 +10,5 @@ services:
         value: 3.12.7
       - key: CONTROL_TOWER_DB
         value: /tmp/control_tower.db
+      - key: APP_ENV
+        value: live

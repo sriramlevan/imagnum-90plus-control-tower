@@ -1,6 +1,6 @@
-Claim ID,Client Code,Payer,Provider,Location,DOS,Billed Amount,Claim Balance,Aging Days,Aging Bucket,Worked By,Priority,Inventory Status,Action Code,Status Code,Nearing TFL,Exceeding TFL
-CLM-SAMPLE-9001,CLT-001,UnitedHealthcare,Dr. Elena Vance,Main Campus Clinic,2026-07-15,18500,14200,146,121-180,,Critical,No Touch,AUTH_RETRO,CO-197 Pre-Auth,Yes,No
-CLM-SAMPLE-9002,CLT-001,Aetna,Dr. Marcus Thorne,North Surgical Pavilion,2026-05-10,9800,7450,212,180+,Priya Nair,Critical,Escalated,ESC_PAYER,CO-50 Med Necessity,No,Yes
-CLM-SAMPLE-9003,CLT-002,BlueCross BlueShield,Dr. Aisha Rahman,Downtown Outpatient,2026-08-22,4200,3100,108,91-120,Liam Carter,High,In Progress,REBILL,CO-16 Missing Info,No,No
-CLM-SAMPLE-9004,CLT-003,Cigna,Dr. Kevin O'Connor,Westside Imaging Center,2026-08-01,26400,21800,129,121-180,,Critical,No Touch,APPEAL_L1,CO-50 Med Necessity,Yes,No
-CLM-SAMPLE-9005,CLT-004,Medicare Part B,Dr. Sofia Morales,South Regional Campus,2026-10-20,3100,2450,49,31-60,Noah Jenkins,Medium,In Progress,PAYER_CALL,PEND-REVIEW,No,No
+Claim ID,Client Code,Payer,Location,DOS,Claim Balance,Aging Days,Aging Bucket,Action Code,Status Code,Nearing TFL,Exceeding TFL
+CLM-SAMPLE-9001,CLT-001,UnitedHealthcare,Main Campus Clinic,2026-07-15,14200,146,121-180,AUTH_RETRO,CO-197 Pre-Auth,Yes,No
+CLM-SAMPLE-9002,CLT-001,Aetna,North Surgical Pavilion,2026-05-10,7450,212,180+,ESC_PAYER,CO-50 Med Necessity,No,Yes
+CLM-SAMPLE-9003,CLT-002,BlueCross BlueShield,Downtown Outpatient,2026-08-22,3100,108,91-120,REBILL,CO-16 Missing Info,No,No
+CLM-SAMPLE-9004,CLT-003,Cigna,Westside Imaging Center,2026-08-01,21800,129,121-180,APPEAL_L1,CO-50 Med Necessity,Yes,No
+CLM-SAMPLE-9005,CLT-004,Medicare Part B,South Regional Campus,2026-10-20,2450,49,31-60,PAYER_CALL,PEND-REVIEW,No,No

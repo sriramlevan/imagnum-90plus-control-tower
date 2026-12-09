@@ -68,7 +68,9 @@ CREATE TABLE IF NOT EXISTS claims (
     status_code VARCHAR(64) NOT NULL DEFAULT '',
     nearing_tfl SMALLINT NOT NULL DEFAULT 0,
     exceeding_tfl SMALLINT NOT NULL DEFAULT 0,
+    tfl_limit INTEGER NOT NULL DEFAULT 180,
     tfl_days_remaining INTEGER NOT NULL DEFAULT 90,
+    tfl_status VARCHAR(64) NOT NULL DEFAULT 'Within TFL',
     upload_batch_id INTEGER REFERENCES aging_uploads(id),
     created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP

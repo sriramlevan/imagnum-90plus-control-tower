@@ -24,8 +24,10 @@ CREATE TABLE users (
     full_name NVARCHAR(120) NOT NULL,
     email NVARCHAR(160) NOT NULL UNIQUE,
     role NVARCHAR(40) NOT NULL CHECK (role IN ('Administrator', 'Operations Manager', 'Supervisor', 'AR Analyst', 'Leadership')),
+    password_hash NVARCHAR(256) NOT NULL DEFAULT '',
     assigned_clients NVARCHAR(MAX) DEFAULT 'ALL',
     is_active BIT NOT NULL DEFAULT 1,
+    last_login_at DATETIME2 NULL,
     created_at DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME()
 );
 
@@ -77,6 +79,18 @@ CREATE INDEX idx_claims_bucket ON claims(aging_bucket);
 CREATE INDEX idx_claims_payer ON claims(payer);
 CREATE INDEX idx_claims_status ON claims(inventory_status);
 CREATE INDEX idx_claims_tfl ON claims(nearing_tfl, exceeding_tfl);
+
+CREATE TABLE upload_claim_snapshots (
+    id INT IDENTITY(1,1) PRIMARY KEY,
+    upload_batch_id INT NOT NULL FOREIGN KEY REFERENCES aging_uploads(id),
+    client_id INT NOT NULL FOREIGN KEY REFERENCES clients(id),
+    claim_id NVARCHAR(64) NOT NULL,
+    payer NVARCHAR(120) NOT NULL,
+    aging_days INT NOT NULL,
+    aging_bucket NVARCHAR(24) NOT NULL,
+    claim_balance DECIMAL(12,2) NOT NULL,
+    inventory_status NVARCHAR(40) NOT NULL DEFAULT 'No Touch'
+);
 
 CREATE TABLE findings (
     id INT IDENTITY(1,1) PRIMARY KEY,

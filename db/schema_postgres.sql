@@ -24,8 +24,10 @@ CREATE TABLE IF NOT EXISTS users (
     full_name VARCHAR(120) NOT NULL,
     email VARCHAR(160) NOT NULL UNIQUE,
     role VARCHAR(40) NOT NULL CHECK (role IN ('Administrator', 'Operations Manager', 'Supervisor', 'AR Analyst', 'Leadership')),
+    password_hash TEXT NOT NULL DEFAULT '',
     assigned_clients TEXT DEFAULT 'ALL',
     is_active BOOLEAN NOT NULL DEFAULT TRUE,
+    last_login_at TIMESTAMP,
     created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
@@ -77,6 +79,19 @@ CREATE INDEX IF NOT EXISTS idx_claims_bucket ON claims(aging_bucket);
 CREATE INDEX IF NOT EXISTS idx_claims_payer ON claims(payer);
 CREATE INDEX IF NOT EXISTS idx_claims_status ON claims(inventory_status);
 CREATE INDEX IF NOT EXISTS idx_claims_tfl ON claims(nearing_tfl, exceeding_tfl);
+
+CREATE TABLE IF NOT EXISTS upload_claim_snapshots (
+    id SERIAL PRIMARY KEY,
+    upload_batch_id INTEGER NOT NULL REFERENCES aging_uploads(id),
+    client_id INTEGER NOT NULL REFERENCES clients(id),
+    claim_id VARCHAR(64) NOT NULL,
+    payer VARCHAR(120) NOT NULL,
+    aging_days INTEGER NOT NULL,
+    aging_bucket VARCHAR(24) NOT NULL,
+    claim_balance NUMERIC(12,2) NOT NULL,
+    inventory_status VARCHAR(40) NOT NULL DEFAULT 'No Touch',
+    UNIQUE (upload_batch_id, claim_id)
+);
 
 CREATE TABLE IF NOT EXISTS findings (
     id SERIAL PRIMARY KEY,

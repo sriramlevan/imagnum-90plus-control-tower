@@ -11,7 +11,17 @@ import zipfile
 from datetime import date, datetime, timedelta
 from typing import Any, Dict, List, Optional, Tuple
 
-from backend.db import bucket_from_days, classify_tfl, log_audit, parse_dos_date, sync_current_month_trend
+from backend.db import (
+    ACTION_CODES,
+    AGING_BUCKETS,
+    STATUS_CODES,
+    bucket_from_days,
+    classify_tfl,
+    is_yet_to_address,
+    log_audit,
+    parse_dos_date,
+    sync_current_month_trend,
+)
 
 HEADER_ALIASES: Dict[str, str] = {
     "claimid": "claim_id",
@@ -43,9 +53,6 @@ HEADER_ALIASES: Dict[str, str] = {
     "dos": "dos",
     "dateofservice": "dos",
     "servicedate": "dos",
-    "billedamount": "billed_amount",
-    "billed": "billed_amount",
-    "chargeamount": "billed_amount",
     "claimbalance": "claim_balance",
     "balance": "claim_balance",
     "arbalance": "claim_balance",
@@ -54,26 +61,65 @@ HEADER_ALIASES: Dict[str, str] = {
     "days": "aging_days",
     "agingbucket": "aging_bucket",
     "bucket": "aging_bucket",
-    "workedby": "worked_by",
-    "collector": "worked_by",
-    "analyst": "worked_by",
-    "priority": "priority",
-    "inventorystatus": "inventory_status",
     "actioncode": "action_code",
     "statuscode": "status_code",
     "denialcode": "status_code",
-    "nearingtfl": "nearing_tfl",
-    "neartfl": "nearing_tfl",
-    "exceedingtfl": "exceeding_tfl",
-    "exceededtfl": "exceeding_tfl",
-    "pasttfl": "exceeding_tfl",
-    "tfldaysremaining": "tfl_days_remaining",
-    "tfldays": "tfl_days_remaining",
     "tfllimit": "tfl_limit",
     "tfl": "tfl_limit",
     "tfldayslimit": "tfl_limit",
     "tflwindow": "tfl_limit",
 }
+
+TEMPLATE_HEADER_LABELS: List[str] = [
+    "Visit/Claim #",
+    "Client Code",
+    "MRN / Chart #",
+    "Payer",
+    "Location",
+    "DOS",
+    "Claim Balance",
+    "Aging Days",
+    "Aging Bucket",
+    "Action Code",
+    "Status Code",
+    "TFL Limit",
+]
+
+REQUIRED_TEMPLATE_FIELDS: Tuple[str, ...] = (
+    "claim_id",
+    "mrn_chart",
+    "payer",
+    "location",
+    "dos",
+    "claim_balance",
+    "aging_days",
+    "aging_bucket",
+    "action_code",
+    "status_code",
+    "tfl_limit",
+)
+
+PLACEHOLDER_TEXT_VALUES = {
+    "na",
+    "n/a",
+    "none",
+    "null",
+    "nil",
+    "unknown",
+    "unspecified",
+    "-",
+    "--",
+    "tbd",
+    "test",
+}
+
+
+class AgingValidationError(ValueError):
+    """Raised when an uploaded aging file fails header or field-level validation."""
+
+    def __init__(self, message: str, errors: Optional[List[str]] = None) -> None:
+        super().__init__(message)
+        self.errors: List[str] = errors or [message]
 
 PHI_EXCLUDED_HEADERS = {
     "admitdate",
@@ -213,6 +259,297 @@ def parse_delimited_bytes(data: bytes, file_name: str) -> List[Dict[str, str]]:
     return [dict(row) for row in reader if any((v or "").strip() for v in row.values())]
 
 
+def _strict_int(val: Any) -> Optional[int]:
+    s = str(val or "").strip().replace(",", "")
+    if not s or not re.fullmatch(r"-?\d+", s):
+        return None
+    return int(s)
+
+
+def _strict_float(val: Any) -> Optional[float]:
+    s = str(val or "").strip().replace("$", "").replace(",", "").strip()
+    if not s or not re.fullmatch(r"-?\d+(?:\.\d+)?", s):
+        return None
+    return float(s)
+
+
+def _validate_and_prepare_rows(
+    conn: sqlite3.Connection,
+    raw_rows: List[Dict[str, str]],
+    default_client_id: Optional[int],
+) -> Tuple[List[Dict[str, Any]], List[str]]:
+    """Strictly validate headers and all 12 template fields across every row."""
+    errors: List[str] = []
+    phi_stripped_set: set[str] = set()
+    today = date.today()
+
+    # Validate headers from first row keys
+    raw_headers = [h for h in raw_rows[0].keys() if h is not None and str(h).strip()]
+    mapped_fields: set[str] = set()
+    unsupported_headers: List[str] = []
+    for h in raw_headers:
+        nk = _norm_header(h)
+        if nk in PHI_EXCLUDED_HEADERS:
+            phi_stripped_set.add(h.strip())
+            continue
+        mapped = HEADER_ALIASES.get(nk)
+        if not mapped:
+            unsupported_headers.append(h.strip())
+        else:
+            mapped_fields.add(mapped)
+
+    if unsupported_headers:
+        errors.append(
+            f"Header validation error — unsupported/unrelated column(s): {', '.join(unsupported_headers)}. "
+            f"Allowed 12-column template: {', '.join(TEMPLATE_HEADER_LABELS)}."
+        )
+
+    missing_fields = [f for f in REQUIRED_TEMPLATE_FIELDS if f not in mapped_fields]
+    if default_client_id is None and "client_code" not in mapped_fields and "client" not in mapped_fields:
+        missing_fields.insert(1, "client_code")
+    if missing_fields:
+        label_map = {
+            "claim_id": "Visit/Claim #",
+            "client_code": "Client Code",
+            "mrn_chart": "MRN / Chart #",
+            "payer": "Payer",
+            "location": "Location",
+            "dos": "DOS",
+            "claim_balance": "Claim Balance",
+            "aging_days": "Aging Days",
+            "aging_bucket": "Aging Bucket",
+            "action_code": "Action Code",
+            "status_code": "Status Code",
+            "tfl_limit": "TFL Limit",
+        }
+        missing_labels = [label_map.get(f, f) for f in missing_fields]
+        errors.append(
+            f"Missing required column(s): {', '.join(missing_labels)}. "
+            f"Required template: {', '.join(TEMPLATE_HEADER_LABELS)}."
+        )
+
+    if errors:
+        raise AgingValidationError(errors[0], errors)
+
+    clients_by_name: Dict[str, Tuple[int, str]] = {}
+    clients_by_code: Dict[str, Tuple[int, str]] = {}
+    clients_by_id: Dict[int, str] = {}
+    for row in conn.execute("SELECT id, client_code, client_name FROM clients ORDER BY id").fetchall():
+        clients_by_id[int(row["id"])] = row["client_code"]
+        clients_by_name[row["client_name"].strip().lower()] = (int(row["id"]), row["client_code"])
+        clients_by_code[row["client_code"].strip().lower()] = (int(row["id"]), row["client_code"])
+
+    status_lookup = {s.strip().lower(): s for s in STATUS_CODES}
+    action_lookup = {a.strip().lower(): a for a in ACTION_CODES}
+    bucket_lookup = {b.strip().lower(): b for b in AGING_BUCKETS}
+
+    seen_claim_ids: Dict[str, int] = {}
+    prepared: List[Dict[str, Any]] = []
+
+    for idx, raw in enumerate(raw_rows, start=2):
+        norm: Dict[str, str] = {}
+        for k, v in raw.items():
+            nk = _norm_header(k)
+            if nk in PHI_EXCLUDED_HEADERS:
+                phi_stripped_set.add(k.strip())
+                continue
+            mapped = HEADER_ALIASES.get(nk)
+            if mapped:
+                norm[mapped] = (v or "").strip() if isinstance(v, str) else str(v or "").strip()
+
+        row_errs: List[str] = []
+
+        # 1. Visit/Claim #
+        claim_id = norm.get("claim_id", "")
+        if not claim_id:
+            row_errs.append(f"Row {idx} [Visit/Claim #]: Value is required.")
+        elif len(claim_id) > 64 or not re.fullmatch(r"[A-Za-z0-9._/\-#]+", claim_id):
+            row_errs.append(
+                f"Row {idx} [Visit/Claim #]: Invalid format '{claim_id}'. Use letters, digits, '-', '_', '/', '.' without spaces."
+            )
+        elif claim_id.lower() in seen_claim_ids:
+            row_errs.append(
+                f"Row {idx} [Visit/Claim #]: Duplicate Visit/Claim # '{claim_id}' (already appears on Row {seen_claim_ids[claim_id.lower()]})."
+            )
+        else:
+            seen_claim_ids[claim_id.lower()] = idx
+
+        # 2. Client Code
+        c_code = norm.get("client_code", "")
+        c_name = norm.get("client", "")
+        cid: Optional[int] = None
+        if c_code:
+            hit = clients_by_code.get(c_code.lower()) or clients_by_name.get(c_code.lower())
+            if not hit:
+                row_errs.append(f"Row {idx} [Client Code]: '{c_code}' does not match any client in Client Master.")
+            else:
+                cid = hit[0]
+                if default_client_id is not None and cid != default_client_id:
+                    row_errs.append(
+                        f"Row {idx} [Client Code]: '{c_code}' does not match selected upload client ({clients_by_id.get(default_client_id, default_client_id)})."
+                    )
+        elif c_name:
+            hit = clients_by_name.get(c_name.lower()) or clients_by_code.get(c_name.lower())
+            if not hit:
+                row_errs.append(f"Row {idx} [Client]: '{c_name}' does not match any client in Client Master.")
+            else:
+                cid = hit[0]
+                if default_client_id is not None and cid != default_client_id:
+                    row_errs.append(
+                        f"Row {idx} [Client]: '{c_name}' does not match selected upload client ({clients_by_id.get(default_client_id, default_client_id)})."
+                    )
+        elif default_client_id is not None and default_client_id in clients_by_id:
+            cid = default_client_id
+        else:
+            row_errs.append(f"Row {idx} [Client Code]: Value is required when no target client is selected.")
+
+        # 3. MRN / Chart #
+        mrn_chart = norm.get("mrn_chart", "")
+        if not mrn_chart:
+            row_errs.append(f"Row {idx} [MRN / Chart #]: Value is required.")
+        elif len(mrn_chart) > 64 or not re.fullmatch(r"[A-Za-z0-9._/\-#]+", mrn_chart):
+            row_errs.append(
+                f"Row {idx} [MRN / Chart #]: Invalid format '{mrn_chart}'. Use letters, digits, '-', '_', '/', '.' without spaces."
+            )
+
+        # 4. Payer
+        payer = norm.get("payer", "")
+        if not payer:
+            row_errs.append(f"Row {idx} [Payer]: Value is required.")
+        elif (
+            len(payer) < 2
+            or len(payer) > 80
+            or payer.lower() in PLACEHOLDER_TEXT_VALUES
+            or not re.search(r"[A-Za-z]{2,}", payer)
+            or not re.fullmatch(r"[A-Za-z0-9 &.,'/\-()]+", payer)
+        ):
+            row_errs.append(f"Row {idx} [Payer]: Invalid payer name '{payer}'. Enter a valid insurance payer name.")
+
+        # 5. Location
+        location = norm.get("location", "")
+        if not location:
+            row_errs.append(f"Row {idx} [Location]: Value is required.")
+        elif (
+            len(location) < 2
+            or len(location) > 80
+            or location.lower() in PLACEHOLDER_TEXT_VALUES
+            or not re.search(r"[A-Za-z]{2,}", location)
+            or not re.fullmatch(r"[A-Za-z0-9 &.,'/\-()#]+", location)
+        ):
+            row_errs.append(f"Row {idx} [Location]: Invalid location '{location}'. Enter a valid clinic/facility name.")
+
+        # 6. DOS
+        dos_raw = norm.get("dos", "")
+        dos_parsed = parse_dos_date(dos_raw)
+        if not dos_raw:
+            row_errs.append(f"Row {idx} [DOS]: Value is required.")
+        elif not dos_parsed:
+            row_errs.append(f"Row {idx} [DOS]: Invalid date '{dos_raw}'. Use MM/DD/YYYY or YYYY-MM-DD.")
+        elif dos_parsed > (today + timedelta(days=1)):
+            row_errs.append(f"Row {idx} [DOS]: Date of service '{dos_raw}' cannot be in the future.")
+
+        # 7. Claim Balance
+        bal_raw = norm.get("claim_balance", "")
+        claim_balance = _strict_float(bal_raw)
+        if not bal_raw:
+            row_errs.append(f"Row {idx} [Claim Balance]: Value is required.")
+        elif claim_balance is None or claim_balance < 0:
+            row_errs.append(f"Row {idx} [Claim Balance]: Invalid amount '{bal_raw}'. Enter a non-negative number.")
+
+        # 8. Aging Days
+        days_raw = norm.get("aging_days", "")
+        aging_days = _strict_int(days_raw)
+        if not days_raw:
+            row_errs.append(f"Row {idx} [Aging Days]: Value is required.")
+        elif aging_days is None or aging_days < 0 or aging_days > 3650:
+            row_errs.append(f"Row {idx} [Aging Days]: Invalid integer '{days_raw}'. Enter a whole number between 0 and 3650.")
+
+        # 9. Aging Bucket
+        bucket_raw = norm.get("aging_bucket", "")
+        aging_bucket = bucket_lookup.get(bucket_raw.lower(), "")
+        if not bucket_raw:
+            row_errs.append(f"Row {idx} [Aging Bucket]: Value is required.")
+        elif not aging_bucket:
+            row_errs.append(
+                f"Row {idx} [Aging Bucket]: Invalid value '{bucket_raw}'. Allowed: {', '.join(AGING_BUCKETS)}."
+            )
+        elif aging_days is not None and 0 <= aging_days <= 3650:
+            expected_bucket = bucket_from_days(aging_days)
+            if aging_bucket != expected_bucket:
+                row_errs.append(
+                    f"Row {idx} [Aging Bucket]: '{bucket_raw}' does not match Aging Days {aging_days} (expected '{expected_bucket}')."
+                )
+
+        # 10. Action Code
+        act_raw = norm.get("action_code", "")
+        action_code = action_lookup.get(act_raw.lower(), "")
+        if not act_raw:
+            row_errs.append(f"Row {idx} [Action Code]: Value is required.")
+        elif not action_code:
+            row_errs.append(
+                f"Row {idx} [Action Code]: Invalid value '{act_raw}'. Allowed: {', '.join(ACTION_CODES)}."
+            )
+
+        # 11. Status Code
+        stat_raw = norm.get("status_code", "")
+        status_code = status_lookup.get(stat_raw.lower(), "")
+        if not stat_raw:
+            row_errs.append(f"Row {idx} [Status Code]: Value is required.")
+        elif not status_code:
+            row_errs.append(
+                f"Row {idx} [Status Code]: Invalid value '{stat_raw}'. Allowed: {', '.join(STATUS_CODES)}."
+            )
+
+        # 12. TFL Limit
+        tfl_raw = norm.get("tfl_limit", "")
+        tfl_limit = _strict_int(tfl_raw)
+        if not tfl_raw:
+            row_errs.append(f"Row {idx} [TFL Limit]: Value is required.")
+        elif tfl_limit is None or tfl_limit < 1 or tfl_limit > 730:
+            row_errs.append(f"Row {idx} [TFL Limit]: Invalid days '{tfl_raw}'. Enter a whole number between 1 and 730.")
+
+        if row_errs:
+            errors.extend(row_errs)
+            continue
+
+        dos_iso = dos_parsed.isoformat()  # type: ignore[union-attr]
+        tfl_info = classify_tfl(dos_iso, tfl_limit or 180, status_code, fallback_aging_days=aging_days or 0, ref_today=today)
+        inv_status = "No Touch" if is_yet_to_address(status_code) else "In Progress"
+        priority = (
+            "Critical"
+            if (aging_days or 0) > 120 or (claim_balance or 0.0) >= 10000
+            else ("High" if (aging_days or 0) > 90 else "Medium")
+        )
+        prepared.append(
+            {
+                "claim_id": claim_id,
+                "client_id": cid,
+                "mrn_chart": mrn_chart,
+                "payer": payer,
+                "location": location,
+                "dos": dos_iso,
+                "claim_balance": float(claim_balance or 0.0),
+                "aging_days": int(aging_days or 0),
+                "aging_bucket": aging_bucket,
+                "action_code": action_code,
+                "status_code": status_code,
+                "inv_status": inv_status,
+                "priority": priority,
+                "tfl_limit": int(tfl_limit or 180),
+                "nearing_tfl": tfl_info["nearing_tfl"],
+                "exceeding_tfl": tfl_info["exceeding_tfl"],
+                "tfl_days_remaining": tfl_info["tfl_days_remaining"],
+                "tfl_status": tfl_info["tfl_status"],
+            }
+        )
+
+    if errors:
+        summary = f"Upload rejected — {len(errors)} validation error(s) found. First issue: {errors[0]}"
+        raise AgingValidationError(summary, errors[:50])
+
+    return prepared, sorted(phi_stripped_set)
+
+
 def import_aging_file(
     conn: sqlite3.Connection,
     file_bytes: bytes,
@@ -222,7 +559,7 @@ def import_aging_file(
     default_client_id: Optional[int] = None,
     notes: str = "",
 ) -> Dict[str, Any]:
-    """Parse CSV/TSV/XLSX aging report and upsert claims into database."""
+    """Validate and parse CSV/TSV/XLSX aging report, then atomically upsert claims into database."""
     lower = (file_name or "").lower()
     if lower.endswith(".xlsx"):
         raw_rows = parse_xlsx_bytes(file_bytes)
@@ -230,17 +567,9 @@ def import_aging_file(
         raw_rows = parse_delimited_bytes(file_bytes, file_name)
 
     if not raw_rows:
-        raise ValueError("Uploaded file contains no data rows. Verify headers and rows.")
+        raise AgingValidationError("Uploaded file contains no data rows. Verify headers and rows.")
 
-    # Map clients by name & code
-    clients_by_name: Dict[str, int] = {}
-    clients_by_code: Dict[str, int] = {}
-    first_client_id: Optional[int] = None
-    for row in conn.execute("SELECT id, client_code, client_name FROM clients ORDER BY id").fetchall():
-        if first_client_id is None:
-            first_client_id = row["id"]
-        clients_by_name[row["client_name"].strip().lower()] = row["id"]
-        clients_by_code[row["client_code"].strip().lower()] = row["id"]
+    prepared_rows, phi_stripped = _validate_and_prepare_rows(conn, raw_rows, default_client_id)
 
     import secrets
     batch_code = f"BATCH-{datetime.now().strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(2).upper()}"
@@ -257,94 +586,44 @@ def import_aging_file(
 
     inserted = 0
     updated = 0
-    rejected = 0
-    errors: List[str] = []
     total_ar = 0.0
     ar_90_plus = 0.0
-    phi_stripped_set: set[str] = set()
-    today = date.today()
 
-    for idx, raw in enumerate(raw_rows, start=2):
-        norm: Dict[str, Any] = {}
-        for k, v in raw.items():
-            nk = _norm_header(k)
-            if nk in PHI_EXCLUDED_HEADERS:
-                phi_stripped_set.add(k.strip())
-                continue
-            mapped = HEADER_ALIASES.get(nk)
-            if mapped:
-                norm[mapped] = v.strip() if isinstance(v, str) else v
-
-        claim_id = str(norm.get("claim_id") or "").strip()
-        if not claim_id:
-            rejected += 1
-            errors.append(f"Row {idx}: Missing Visit/Claim #")
-            continue
-        mrn_chart = str(norm.get("mrn_chart") or "").strip()
-
-        # Resolve client
-        cid = default_client_id
-        c_code = str(norm.get("client_code") or "").strip().lower()
-        c_name = str(norm.get("client") or "").strip().lower()
-        if c_code and c_code in clients_by_code:
-            cid = clients_by_code[c_code]
-        elif c_name and c_name in clients_by_name:
-            cid = clients_by_name[c_name]
-        elif cid is None:
-            cid = first_client_id
-
-        if cid is None:
-            rejected += 1
-            errors.append(f"Row {idx}: No target client available")
-            continue
-
-        payer = str(norm.get("payer") or "Unspecified").strip() or "Unspecified"
-        provider = str(norm.get("provider") or "").strip()
-        location = str(norm.get("location") or "").strip()
-        dos_raw = str(norm.get("dos") or "").strip()
-        dos_parsed = parse_dos_date(dos_raw)
-        if norm.get("aging_days") not in (None, ""):
-            aging_days = _parse_int(norm.get("aging_days"), 95)
-        elif dos_parsed:
-            aging_days = max(0, (today - dos_parsed).days)
-        else:
-            aging_days = 95
-        aging_bucket = str(norm.get("aging_bucket") or "").strip() or bucket_from_days(aging_days)
-        dos = dos_parsed.isoformat() if dos_parsed else (dos_raw or (today - timedelta(days=aging_days)).isoformat())
-        claim_balance = _parse_float(norm.get("claim_balance"), 0.0)
-        billed_amount = _parse_float(norm.get("billed_amount"), claim_balance)
-        worked_by = str(norm.get("worked_by") or "").strip()
-        inv_status = str(norm.get("inventory_status") or "").strip()
-        if not inv_status:
-            inv_status = "No Touch" if not worked_by else "In Progress"
-        priority = str(norm.get("priority") or "").strip()
-        if priority not in ("Critical", "High", "Medium", "Low"):
-            priority = "Critical" if aging_days > 120 or claim_balance >= 10000 else ("High" if aging_days > 90 else "Medium")
-
-        action_code = str(norm.get("action_code") or "").strip()
-        status_code = str(norm.get("status_code") or "").strip() or "Yet to address"
-        tfl_limit = _parse_int(norm.get("tfl_limit"), 180)
-        tfl_info = classify_tfl(dos, tfl_limit, status_code, fallback_aging_days=aging_days, ref_today=today)
-        nearing_tfl = tfl_info["nearing_tfl"]
-        exceeding_tfl = tfl_info["exceeding_tfl"]
-        tfl_days = tfl_info["tfl_days_remaining"]
-        tfl_status = tfl_info["tfl_status"]
-        last_touch = today.isoformat() if worked_by else ""
+    for item in prepared_rows:
+        claim_id = item["claim_id"]
+        cid = item["client_id"]
+        mrn_chart = item["mrn_chart"]
+        payer = item["payer"]
+        location = item["location"]
+        dos = item["dos"]
+        claim_balance = item["claim_balance"]
+        billed_amount = claim_balance
+        aging_days = item["aging_days"]
+        aging_bucket = item["aging_bucket"]
+        action_code = item["action_code"]
+        status_code = item["status_code"]
+        inv_status = item["inv_status"]
+        priority = item["priority"]
+        tfl_limit = item["tfl_limit"]
+        nearing_tfl = item["nearing_tfl"]
+        exceeding_tfl = item["exceeding_tfl"]
+        tfl_days = item["tfl_days_remaining"]
+        tfl_status = item["tfl_status"]
 
         existing = conn.execute("SELECT id FROM claims WHERE claim_id = ?", (claim_id,)).fetchone()
         if existing:
             conn.execute(
                 """
                 UPDATE claims SET
-                    client_id=?, mrn_chart=?, payer=?, provider=?, location=?, dos=?, billed_amount=?, claim_balance=?,
-                    aging_days=?, aging_bucket=?, worked_by=?, last_touch_date=?, priority=?, inventory_status=?,
+                    client_id=?, mrn_chart=?, payer=?, provider='', location=?, dos=?, billed_amount=?, claim_balance=?,
+                    aging_days=?, aging_bucket=?, worked_by='', last_touch_date='', priority=?, inventory_status=?,
                     action_code=?, status_code=?, nearing_tfl=?, exceeding_tfl=?, tfl_limit=?, tfl_days_remaining=?, tfl_status=?,
                     upload_batch_id=?, updated_at=CURRENT_TIMESTAMP
                 WHERE claim_id=?
                 """,
                 (
-                    cid, mrn_chart, payer, provider, location, dos, billed_amount, claim_balance,
-                    aging_days, aging_bucket, worked_by, last_touch, priority, inv_status,
+                    cid, mrn_chart, payer, location, dos, billed_amount, claim_balance,
+                    aging_days, aging_bucket, priority, inv_status,
                     action_code, status_code, nearing_tfl, exceeding_tfl, tfl_limit, tfl_days, tfl_status,
                     batch_id, claim_id,
                 ),
@@ -357,11 +636,11 @@ def import_aging_file(
                     claim_id, client_id, mrn_chart, payer, provider, location, dos, billed_amount, claim_balance,
                     aging_days, aging_bucket, worked_by, last_touch_date, priority, inventory_status,
                     action_code, status_code, nearing_tfl, exceeding_tfl, tfl_limit, tfl_days_remaining, tfl_status, upload_batch_id
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, '', '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
-                    claim_id, cid, mrn_chart, payer, provider, location, dos, billed_amount, claim_balance,
-                    aging_days, aging_bucket, worked_by, last_touch, priority, inv_status,
+                    claim_id, cid, mrn_chart, payer, location, dos, billed_amount, claim_balance,
+                    aging_days, aging_bucket, priority, inv_status,
                     action_code, status_code, nearing_tfl, exceeding_tfl, tfl_limit, tfl_days, tfl_status, batch_id,
                 ),
             )
@@ -390,10 +669,10 @@ def import_aging_file(
     conn.execute(
         """
         UPDATE aging_uploads
-        SET inserted_rows=?, updated_rows=?, rejected_rows=?, total_ar_amount=?, ar_90_plus_amount=?, status='Completed'
+        SET inserted_rows=?, updated_rows=?, rejected_rows=0, total_ar_amount=?, ar_90_plus_amount=?, status='Completed'
         WHERE id=?
         """,
-        (inserted, updated, rejected, round(total_ar, 2), round(ar_90_plus, 2), batch_id),
+        (inserted, updated, round(total_ar, 2), round(ar_90_plus, 2), batch_id),
     )
 
     log_audit(
@@ -403,11 +682,10 @@ def import_aging_file(
         "Aging Upload",
         "IMPORT_COMPLETED",
         batch_code,
-        f"File={file_name}; Inserted={inserted}; Updated={updated}; Rejected={rejected}; 90+ AR=${ar_90_plus:,.2f}",
+        f"File={file_name}; Inserted={inserted}; Updated={updated}; Rejected=0; 90+ AR=${ar_90_plus:,.2f}",
     )
     sync_current_month_trend(conn)
 
-    phi_stripped = sorted(phi_stripped_set)
     comparison = None
     if default_client_id:
         comparison = compare_upload_batches(conn, default_client_id, current_batch_id=batch_id)
@@ -419,17 +697,90 @@ def import_aging_file(
             comparison = compare_upload_batches(conn, snap_cids[0][0], current_batch_id=batch_id)
 
     return {
+        "batch_id": batch_id,
         "batch_code": batch_code,
         "file_name": file_name,
         "total_rows": len(raw_rows),
         "inserted_rows": inserted,
         "updated_rows": updated,
-        "rejected_rows": rejected,
+        "rejected_rows": 0,
         "total_ar_amount": round(total_ar, 2),
         "ar_90_plus_amount": round(ar_90_plus, 2),
         "phi_columns_stripped": phi_stripped,
         "comparison": comparison,
-        "errors": errors[:15],
+        "errors": [],
+    }
+
+
+def delete_upload_batch(
+    conn: sqlite3.Connection,
+    batch_id: int,
+    actor_name: str,
+    actor_role: str,
+) -> Dict[str, Any]:
+    """Delete a mistakenly uploaded aging batch and remove/revert its claims safely."""
+    batch = conn.execute("SELECT * FROM aging_uploads WHERE id = ?", (batch_id,)).fetchone()
+    if not batch:
+        raise ValueError("Upload batch not found.")
+
+    affected_claims = conn.execute(
+        "SELECT id, claim_id FROM claims WHERE upload_batch_id = ?", (batch_id,)
+    ).fetchall()
+
+    removed_claims = 0
+    restored_claims = 0
+    for row in affected_claims:
+        prev_snap = conn.execute(
+            """
+            SELECT * FROM upload_claim_snapshots
+            WHERE claim_id = ? AND upload_batch_id != ?
+            ORDER BY upload_batch_id DESC LIMIT 1
+            """,
+            (row["claim_id"], batch_id),
+        ).fetchone()
+        if prev_snap:
+            conn.execute(
+                """
+                UPDATE claims
+                SET client_id=?, mrn_chart=?, payer=?, aging_days=?, aging_bucket=?,
+                    claim_balance=?, inventory_status=?, upload_batch_id=?, updated_at=CURRENT_TIMESTAMP
+                WHERE id=?
+                """,
+                (
+                    prev_snap["client_id"],
+                    prev_snap["mrn_chart"],
+                    prev_snap["payer"],
+                    prev_snap["aging_days"],
+                    prev_snap["aging_bucket"],
+                    prev_snap["claim_balance"],
+                    prev_snap["inventory_status"],
+                    prev_snap["upload_batch_id"],
+                    row["id"],
+                ),
+            )
+            restored_claims += 1
+        else:
+            conn.execute("DELETE FROM claims WHERE id = ?", (row["id"],))
+            removed_claims += 1
+
+    conn.execute("DELETE FROM upload_claim_snapshots WHERE upload_batch_id = ?", (batch_id,))
+    conn.execute("DELETE FROM aging_uploads WHERE id = ?", (batch_id,))
+    sync_current_month_trend(conn)
+    log_audit(
+        conn,
+        actor_name,
+        actor_role,
+        "Aging Upload",
+        "UPLOAD_DELETED",
+        batch["batch_code"],
+        f"Deleted file={batch['file_name']}; RemovedClaims={removed_claims}; RestoredClaims={restored_claims}",
+    )
+    return {
+        "deleted_batch_id": batch_id,
+        "batch_code": batch["batch_code"],
+        "file_name": batch["file_name"],
+        "removed_claims": removed_claims,
+        "restored_claims": restored_claims,
     }
 
 

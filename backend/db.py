@@ -214,6 +214,10 @@ def parse_dos_date(dos_str: str) -> Optional[date]:
     return None
 
 
+def is_yet_to_address(status_code: str) -> bool:
+    return (status_code or "").strip().lower() == "yet to address"
+
+
 def classify_tfl(
     dos_str: str,
     tfl_limit: int,
@@ -230,7 +234,7 @@ def classify_tfl(
     days_elapsed = max(0, (today_d - dos_d).days) if dos_d else max(0, int(fallback_aging_days or 0))
     limit_val = max(1, int(tfl_limit or 180))
     remaining = limit_val - days_elapsed
-    yet_to_addr = (status_code or "").strip().lower() == "yet to address"
+    yet_to_addr = is_yet_to_address(status_code)
 
     if remaining < 0:
         return {
@@ -1367,8 +1371,9 @@ def build_claim_where(filters: Dict[str, Any], include_resolved: bool = False) -
     queue = filters.get("queue")
     if queue == "high_dollar":
         clauses.append("c.claim_balance >= cl.high_dollar_threshold")
+        clauses.append("LOWER(TRIM(c.status_code)) = 'yet to address'")
     elif queue == "no_touch":
-        clauses.append("(c.inventory_status = 'No Touch' OR c.worked_by = '' OR c.worked_by IS NULL)")
+        clauses.append("LOWER(TRIM(c.status_code)) = 'yet to address'")
     elif queue == "nearing_tfl":
         clauses.append("c.nearing_tfl = 1")
     elif queue == "exceeding_tfl":

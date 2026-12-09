@@ -5,7 +5,7 @@ from __future__ import annotations
 import sqlite3
 from typing import Any, Dict, List
 
-from backend.db import build_claim_where
+from backend.db import build_claim_where, is_yet_to_address
 
 STATUS_PLAYBOOKS: Dict[str, Dict[str, Any]] = {
     "CO-50 Med Necessity": {
@@ -77,7 +77,7 @@ def score_claim(row: Dict[str, Any]) -> Dict[str, Any]:
     status_code = row.get("status_code") or ""
     high_dollar_threshold = float(row.get("high_dollar_threshold") or 5000.0)
 
-    is_no_touch = inv_status == "No Touch" or not worked_by
+    is_no_touch = is_yet_to_address(status_code)
     is_high_dollar = balance >= high_dollar_threshold
 
     score = 18.0
@@ -207,14 +207,14 @@ def generate_ai_recommendations(conn: sqlite3.Connection, filters: Dict[str, Any
         cb["total_ar"] += bal
         if is_90:
             cb["ar_90_plus"] += bal
-            if c["inventory_status"] == "No Touch" or not (c["worked_by"] or "").strip():
+            if is_yet_to_address(c["status_code"]):
                 cb["no_touch_90"] += bal
                 no_touch_90_val += bal
                 no_touch_90_cnt += 1
-            if bal >= float(c["high_dollar_threshold"] or 5000.0):
-                cb["high_dollar_90"] += bal
-                high_dollar_90_val += bal
-                high_dollar_90_cnt += 1
+                if bal >= float(c["high_dollar_threshold"] or 5000.0):
+                    cb["high_dollar_90"] += bal
+                    high_dollar_90_val += bal
+                    high_dollar_90_cnt += 1
 
         if c["nearing_tfl"]:
             nearing_tfl_val += bal

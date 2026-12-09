@@ -27,6 +27,7 @@ from backend.db import (
     get_app_env,
     get_conn,
     get_database_url,
+    is_yet_to_address,
     log_audit,
     sync_current_month_trend,
 )
@@ -35,7 +36,12 @@ from backend.exporter import (
     build_printable_report_html,
     build_xlsx_bytes,
 )
-from backend.importer import compare_upload_batches, import_aging_file
+from backend.importer import (
+    AgingValidationError,
+    compare_upload_batches,
+    delete_upload_batch,
+    import_aging_file,
+)
 from backend.rbac import (
     DEFAULT_ROLE_ACTORS,
     create_session_token,
@@ -116,12 +122,12 @@ def compute_kpis_and_breakdowns(conn: sqlite3.Connection, filters: Dict[str, Any
         bucket_map[b_key]["amount"] += bal
         bucket_map[b_key]["count"] += 1
 
-        if bal >= float(c["high_dollar_threshold"] or 5000.0):
+        is_yta = is_yet_to_address(c["status_code"])
+        if is_yta and bal >= float(c["high_dollar_threshold"] or 5000.0):
             high_dollar_count += 1
             high_dollar_ar += bal
 
-        is_nt = c["inventory_status"] == "No Touch" or not (c["worked_by"] or "").strip()
-        if is_nt:
+        if is_yta:
             no_touch_count += 1
             no_touch_ar += bal
 
@@ -538,8 +544,8 @@ def handle_api_request(
                     COALESCE(SUM(c.claim_balance), 0) AS total_ar,
                     COALESCE(SUM(CASE WHEN c.aging_days > 90 THEN c.claim_balance ELSE 0 END), 0) AS ar_90_plus,
                     COALESCE(SUM(CASE WHEN c.nearing_tfl = 1 OR c.exceeding_tfl = 1 THEN c.claim_balance ELSE 0 END), 0) AS tfl_risk_ar,
-                    COALESCE(SUM(CASE WHEN c.inventory_status = 'No Touch' OR c.worked_by = '' THEN c.claim_balance ELSE 0 END), 0) AS no_touch_ar,
-                    COALESCE(SUM(CASE WHEN c.claim_balance >= cl.high_dollar_threshold AND c.aging_days > 90 THEN c.claim_balance ELSE 0 END), 0) AS high_dollar_90_ar
+                    COALESCE(SUM(CASE WHEN LOWER(TRIM(c.status_code)) = 'yet to address' THEN c.claim_balance ELSE 0 END), 0) AS no_touch_ar,
+                    COALESCE(SUM(CASE WHEN c.claim_balance >= cl.high_dollar_threshold AND LOWER(TRIM(c.status_code)) = 'yet to address' AND c.aging_days > 90 THEN c.claim_balance ELSE 0 END), 0) AS high_dollar_90_ar
                 FROM clients cl
                 LEFT JOIN claims c ON c.client_id = cl.id AND c.inventory_status != 'Resolved'
                 GROUP BY cl.id
@@ -740,7 +746,6 @@ def handle_api_request(
         if method == "GET" and path == "/api/claims/bucket-counts":
             filters = extract_filters(query)
             filters.pop("aging_bucket", None)
-            filters.pop("queue", None)
             where_sql, params = build_claim_where(filters)
             rows = conn.execute(
                 f"""
@@ -827,8 +832,9 @@ def handle_api_request(
             enriched = []
             for r in rows:
                 d = dict(r)
-                d["is_high_dollar"] = d["claim_balance"] >= float(d["high_dollar_threshold"] or 5000.0)
-                d["is_no_touch"] = d["inventory_status"] == "No Touch" or not (d["worked_by"] or "").strip()
+                is_yta = is_yet_to_address(d["status_code"])
+                d["is_high_dollar"] = is_yta and (d["claim_balance"] >= float(d["high_dollar_threshold"] or 5000.0))
+                d["is_no_touch"] = is_yta
                 d.update(score_claim(d))
                 enriched.append(d)
 
@@ -986,10 +992,31 @@ def handle_api_request(
                     default_client_id=default_cid,
                     notes=data.get("notes") or "",
                 )
+            except AgingValidationError as exc:
+                st, ct, bd = _json_resp(400, {"error": str(exc), "validation_errors": exc.errors})
+                return st, ct, bd, extra_headers
             except ValueError as exc:
                 st, ct, bd = _json_resp(400, {"error": str(exc)})
                 return st, ct, bd, extra_headers
             st, ct, bd = _json_resp(201, result)
+            return st, ct, bd, extra_headers
+
+        if method == "DELETE" and path.startswith("/api/aging-uploads/"):
+            denied = require_perm("upload_aging")
+            if denied:
+                return denied
+            raw_id = path.split("/api/aging-uploads/", 1)[1]
+            try:
+                batch_id = int(raw_id)
+            except ValueError:
+                st, ct, bd = _json_resp(400, {"error": "Invalid upload batch ID."})
+                return st, ct, bd, extra_headers
+            try:
+                del_res = delete_upload_batch(conn, batch_id, actor_name=actor, actor_role=role)
+            except ValueError as exc:
+                st, ct, bd = _json_resp(404, {"error": str(exc)})
+                return st, ct, bd, extra_headers
+            st, ct, bd = _json_resp(200, del_res)
             return st, ct, bd, extra_headers
 
         # 8. Findings Management

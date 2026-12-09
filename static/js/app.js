@@ -1,0 +1,1415 @@
+import {
+  apiFetch,
+  buildQuery,
+  escapeHtml,
+  fmtCompactCurrency,
+  fmtCurrency,
+  hasPerm,
+  showToast,
+  state,
+} from "./api.js";
+import {
+  renderAgingBucketChart,
+  renderComplianceDonut,
+  renderHorizontalBars,
+  renderTrendChart,
+} from "./charts.js";
+
+const VIEW_META = {
+  dashboard: ["Executive Dashboard", "Real-time multi-client 90+ AR command & AI path-to-5% intelligence"],
+  leadership: ["Leadership Dashboard", "100+ client portfolio compliance matrix & Operations Manager scorecards"],
+  high_dollar: ["High Dollar Inventory", "Prioritized high-balance claims with AI recovery probability & next-best-action"],
+  no_touch: ["No Touch Inventory", "Unworked & unassigned aged claims with bulk triage & auto-routing"],
+  nearing_tfl: ["Nearing TFL Dashboard", "Timely Filing Limit countdown radar & one-click payer escalation"],
+  findings: ["Findings Management", "Track systemic & claim-level audit findings linked to 90+ AR impact"],
+  rcas: ["RCA Management", "5-Why Root Cause Analysis, corrective plans & preventive controls"],
+  actions: ["Action Tracker", "SLA-governed corrective & appeal tasks across collectors and payers"],
+  recoveries: ["Recovery Tracker", "Expected vs. realized 90+ AR recoveries by channel and collector"],
+  escalations: ["Email Escalation Repository", "Logged payer/client escalations with AI-drafted outreach templates"],
+  aging_upload: ["Aging Upload", "Ingest CSV, TSV, or Excel (.xlsx) aging reports across all BRD columns"],
+  clients: ["Client Master", "Enterprise directory supporting 100+ healthcare RCM clients & SLA thresholds"],
+  audit: ["Audit Trail", "Immutable governance log of uploads, claim edits, findings, RCAs & escalations"],
+};
+
+const FILTER_SELECT_IDS = [
+  "client_id",
+  "payer",
+  "aging_bucket",
+  "inventory_status",
+  "priority",
+  "provider",
+  "location",
+  "collector",
+  "status_code",
+  "action_code",
+];
+
+async function init() {
+  bindShellEvents();
+  await Promise.all([loadSession(), loadFilterOptions()]);
+  await renderCurrentView();
+}
+
+function bindShellEvents() {
+  document.querySelectorAll(".nav-item").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const view = btn.dataset.view;
+      switchView(view);
+      document.getElementById("sidebar").classList.remove("open");
+    });
+  });
+
+  document.getElementById("mobile-menu-btn").addEventListener("click", () => {
+    document.getElementById("sidebar").classList.toggle("open");
+  });
+
+  document.getElementById("role-switcher").addEventListener("change", async (e) => {
+    state.role = e.target.value;
+    await loadSession();
+    showToast(`Switched active role to ${state.role}`, "success");
+    await renderCurrentView();
+  });
+
+  document.getElementById("toggle-filters-btn").addEventListener("click", (e) => {
+    const extras = document.querySelectorAll(".extra-filter");
+    const isHidden = extras[0]?.classList.contains("hidden");
+    extras.forEach((el) => el.classList.toggle("hidden", !isHidden));
+    e.target.innerHTML = isHidden ? "Fewer Filters &#9652;" : "More Filters &#9662;";
+  });
+
+  document.getElementById("reset-filters-btn").addEventListener("click", () => {
+    state.filters = {};
+    FILTER_SELECT_IDS.forEach((k) => {
+      const el = document.getElementById(`f-${k}`);
+      if (el) el.value = "";
+    });
+    document.getElementById("filter-search").value = "";
+    updateFilterBadge();
+    renderCurrentView();
+  });
+
+  FILTER_SELECT_IDS.forEach((k) => {
+    const el = document.getElementById(`f-${k}`);
+    if (el) {
+      el.addEventListener("change", () => {
+        if (el.value) state.filters[k] = el.value;
+        else delete state.filters[k];
+        updateFilterBadge();
+        renderCurrentView();
+      });
+    }
+  });
+
+  let searchTimer = null;
+  document.getElementById("filter-search").addEventListener("input", (e) => {
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(() => {
+      const val = e.target.value.trim();
+      if (val) state.filters.search = val;
+      else delete state.filters.search;
+      updateFilterBadge();
+      renderCurrentView();
+    }, 260);
+  });
+
+  // Exports
+  document.getElementById("export-xlsx-btn").addEventListener("click", () => downloadExport("/api/export/xlsx"));
+  document.getElementById("export-csv-btn").addEventListener("click", () => downloadExport("/api/export/csv"));
+  document.getElementById("export-pdf-btn").addEventListener("click", () => {
+    const q = buildQuery(state.filters);
+    window.open(`/api/export/pdf-report${q}`, "_blank");
+  });
+
+  // AI Copilot Drawer
+  const drawer = document.getElementById("ai-drawer");
+  document.getElementById("open-ai-copilot-btn").addEventListener("click", () => drawer.classList.add("open"));
+  document.getElementById("close-ai-drawer").addEventListener("click", () => drawer.classList.remove("open"));
+  document.querySelectorAll(".chip-btn").forEach((b) => {
+    b.addEventListener("click", () => sendAiQuery(b.dataset.prompt));
+  });
+  document.getElementById("ai-chat-form").addEventListener("submit", (e) => {
+    e.preventDefault();
+    const inp = document.getElementById("ai-chat-input");
+    const q = inp.value.trim();
+    if (!q) return;
+    inp.value = "";
+    sendAiQuery(q);
+  });
+
+  // Modal Close
+  document.getElementById("modal-close-btn").addEventListener("click", closeModal);
+  document.getElementById("modal-backdrop").addEventListener("click", (e) => {
+    if (e.target.id === "modal-backdrop") closeModal();
+  });
+}
+
+function updateFilterBadge() {
+  const cnt = Object.keys(state.filters).length;
+  document.getElementById("active-filter-count").textContent = `${cnt} active`;
+}
+
+async function loadSession() {
+  const sess = await apiFetch("/api/session");
+  state.role = sess.role;
+  state.actor = sess.actor;
+  state.permissions = sess.permissions || [];
+  document.getElementById("role-switcher").value = state.role;
+  document.getElementById("actor-display").textContent = `Actor: ${state.actor}`;
+  document.getElementById("nav-audit-btn").classList.toggle("hidden", !hasPerm("view_audit"));
+}
+
+async function loadFilterOptions() {
+  const opts = await apiFetch("/api/filters/options");
+  state.options = opts;
+  document.getElementById("nav-client-count").textContent = opts.clients.length;
+
+  const fillSelect = (id, items, valFn, lblFn) => {
+    const sel = document.getElementById(id);
+    if (!sel) return;
+    const first = sel.options[0];
+    sel.innerHTML = "";
+    sel.appendChild(first);
+    items.forEach((it) => {
+      const opt = document.createElement("option");
+      opt.value = valFn(it);
+      opt.textContent = lblFn(it);
+      sel.appendChild(opt);
+    });
+  };
+
+  fillSelect("f-client_id", opts.clients, (c) => c.id, (c) => `${c.client_code} — ${c.client_name}`);
+  fillSelect("f-payer", opts.payers, (x) => x, (x) => x);
+  fillSelect("f-provider", opts.providers, (x) => x, (x) => x);
+  fillSelect("f-location", opts.locations, (x) => x, (x) => x);
+  fillSelect("f-collector", opts.collectors, (x) => x, (x) => x);
+  fillSelect("f-priority", opts.priorities, (x) => x, (x) => x);
+  fillSelect("f-status_code", opts.status_codes, (x) => x, (x) => x);
+  fillSelect("f-action_code", opts.action_codes, (x) => x, (x) => x);
+  fillSelect("f-inventory_status", opts.inventory_statuses, (x) => x, (x) => x);
+
+  const bucketSel = document.getElementById("f-aging_bucket");
+  opts.aging_buckets.forEach((b) => {
+    const o = document.createElement("option");
+    o.value = b;
+    o.textContent = b;
+    bucketSel.appendChild(o);
+  });
+}
+
+function switchView(view) {
+  state.currentView = view;
+  document.querySelectorAll(".nav-item").forEach((el) => {
+    el.classList.toggle("active", el.dataset.view === view);
+  });
+  const [title, sub] = VIEW_META[view] || ["Control Tower", ""];
+  document.getElementById("page-title").textContent = title;
+  document.getElementById("page-subtitle").textContent = sub;
+  const showFilterBar = ["dashboard", "high_dollar", "no_touch", "nearing_tfl"].includes(view);
+  document.getElementById("global-filter-bar").classList.toggle("hidden", !showFilterBar);
+  renderCurrentView();
+}
+
+async function renderCurrentView() {
+  const root = document.getElementById("app-content");
+  root.innerHTML = `<div class="loading-state">Loading ${escapeHtml(VIEW_META[state.currentView]?.[0] || "module")}...</div>`;
+  try {
+    switch (state.currentView) {
+      case "dashboard":
+        await renderExecutiveDashboard(root);
+        break;
+      case "leadership":
+        await renderLeadershipDashboard(root);
+        break;
+      case "high_dollar":
+        await renderClaimsQueue(root, "high_dollar", "High Dollar Claims Inventory");
+        break;
+      case "no_touch":
+        await renderClaimsQueue(root, "no_touch", "No Touch (Unworked) Inventory");
+        break;
+      case "nearing_tfl":
+        await renderClaimsQueue(root, "tfl_all", "Nearing & Exceeding Timely Filing Radar");
+        break;
+      case "findings":
+        await renderFindings(root);
+        break;
+      case "rcas":
+        await renderRcas(root);
+        break;
+      case "actions":
+        await renderActions(root);
+        break;
+      case "recoveries":
+        await renderRecoveries(root);
+        break;
+      case "escalations":
+        await renderEscalations(root);
+        break;
+      case "aging_upload":
+        await renderAgingUpload(root);
+        break;
+      case "clients":
+        await renderClients(root);
+        break;
+      case "audit":
+        await renderAuditTrail(root);
+        break;
+    }
+  } catch (err) {
+    root.innerHTML = `<div class="card"><h3 style="color:#be123c;margin-top:0">Access / Load Notice</h3><p>${escapeHtml(err.message)}</p></div>`;
+  }
+}
+
+/* ==================== 1. EXECUTIVE DASHBOARD ==================== */
+async function renderExecutiveDashboard(root) {
+  const q = buildQuery(state.filters);
+  const data = await apiFetch(`/api/dashboard${q}`);
+  const k = data.kpis;
+  const ai = data.ai;
+  const ps = ai.portfolio_summary;
+
+  document.getElementById("nav-hd-count").textContent = k.high_dollar_count;
+  document.getElementById("nav-nt-count").textContent = k.no_touch_count;
+  document.getElementById("nav-tfl-count").textContent = k.nearing_tfl_count + k.exceeding_tfl_count;
+
+  const pctStatus = k.pct_90_plus <= 5 ? "status-success" : k.pct_90_plus <= 7.5 ? "status-warn" : "status-danger";
+
+  root.innerHTML = `
+    <!-- 10 BRD KPIs -->
+    <section class="kpi-grid">
+      <div class="kpi-card">
+        <div class="kpi-top"><span class="kpi-label">Total AR</span><span class="badge badge-neutral">${k.total_claims} claims</span></div>
+        <div class="kpi-value num">${fmtCompactCurrency(k.total_ar)}</div>
+        <div class="kpi-sub">${fmtCurrency(k.total_ar)}</div>
+      </div>
+      <div class="kpi-card ${pctStatus}">
+        <div class="kpi-top"><span class="kpi-label">Total 90+ AR</span><span class="badge badge-danger">Aged &gt;90d</span></div>
+        <div class="kpi-value num">${fmtCompactCurrency(k.total_90_ar)}</div>
+        <div class="kpi-sub">${fmtCurrency(k.total_90_ar)}</div>
+      </div>
+      <div class="kpi-card ${pctStatus}">
+        <div class="kpi-top"><span class="kpi-label">90+ Percentage</span><span class="badge ${k.pct_90_plus <= 5 ? "badge-success" : "badge-danger"}">Target &le;5.0%</span></div>
+        <div class="kpi-value num">${k.pct_90_plus}%</div>
+        <div class="kpi-sub">${k.pct_90_plus <= 5 ? "On Target" : `+${(k.pct_90_plus - 5).toFixed(2)}% above target`}</div>
+      </div>
+      <div class="kpi-card status-success" data-goto="recoveries">
+        <div class="kpi-top"><span class="kpi-label">Recovery %</span><span class="badge badge-success">Realized</span></div>
+        <div class="kpi-value num">${k.recovery_pct}%</div>
+        <div class="kpi-sub">${fmtCompactCurrency(k.recovered_amount)} collected</div>
+      </div>
+      <div class="kpi-card status-ai" data-goto="high_dollar">
+        <div class="kpi-top"><span class="kpi-label">High Dollar Claims</span><span class="badge badge-ai">Priority</span></div>
+        <div class="kpi-value num">${k.high_dollar_count}</div>
+        <div class="kpi-sub">${fmtCompactCurrency(k.high_dollar_ar)} balance</div>
+      </div>
+      <div class="kpi-card status-warn" data-goto="no_touch">
+        <div class="kpi-top"><span class="kpi-label">No Touch Claims</span><span class="badge badge-warn">Unworked</span></div>
+        <div class="kpi-value num">${k.no_touch_count}</div>
+        <div class="kpi-sub">${fmtCompactCurrency(k.no_touch_ar)} at risk</div>
+      </div>
+      <div class="kpi-card status-warn" data-goto="nearing_tfl">
+        <div class="kpi-top"><span class="kpi-label">Nearing TFL</span><span class="badge badge-warn">&le;30 days</span></div>
+        <div class="kpi-value num">${k.nearing_tfl_count}</div>
+        <div class="kpi-sub">${fmtCompactCurrency(k.nearing_tfl_ar)}</div>
+      </div>
+      <div class="kpi-card status-danger" data-goto="nearing_tfl">
+        <div class="kpi-top"><span class="kpi-label">Exceeding TFL</span><span class="badge badge-danger">Critical</span></div>
+        <div class="kpi-value num">${k.exceeding_tfl_count}</div>
+        <div class="kpi-sub">${fmtCompactCurrency(k.exceeding_tfl_ar)}</div>
+      </div>
+      <div class="kpi-card" data-goto="findings">
+        <div class="kpi-top"><span class="kpi-label">Open Findings</span><span class="badge badge-info">Audit</span></div>
+        <div class="kpi-value num">${k.open_findings}</div>
+        <div class="kpi-sub">Active RCM findings</div>
+      </div>
+      <div class="kpi-card" data-goto="actions">
+        <div class="kpi-top"><span class="kpi-label">Open Actions</span><span class="badge badge-info">SLA Queue</span></div>
+        <div class="kpi-value num">${k.open_actions}</div>
+        <div class="kpi-sub">Pending resolution</div>
+      </div>
+    </section>
+
+    <!-- AI Recommendation Command Center -->
+    <section class="ai-command-card">
+      <div class="ai-banner-top">
+        <div class="ai-title-row">
+          <span class="ai-pill">&#10024; AI RECOMMENDATION ENGINE</span>
+          <div>
+            <strong style="font-size:15px">Path-to-5% Intelligence &amp; Prioritized Interventions</strong>
+            <div class="card-subtitle">Automated scoring across Balance, TFL countdown, No-Touch decay, and Denial Playbooks</div>
+          </div>
+        </div>
+        <div class="ai-sim-metrics">
+          <div class="ai-sim-stat">
+            <div class="lbl">90+ AR Gap to 5.0%</div>
+            <div class="val num">${fmtCompactCurrency(ps.gap_to_5_dollars)}</div>
+          </div>
+          <div class="ai-sim-stat">
+            <div class="lbl">Top-25 AI Recovery Est.</div>
+            <div class="val num">${fmtCompactCurrency(ps.top_25_est_recovery)}</div>
+          </div>
+          <div class="ai-sim-stat">
+            <div class="lbl">Projected 90+ % After Blitz</div>
+            <div class="val num" style="color:${ps.projected_pct_after_top25 <= 5 ? "#059669" : "#4338ca"}">${ps.projected_pct_after_top25}%</div>
+          </div>
+        </div>
+      </div>
+      <div class="ai-insights-grid">
+        ${ai.insights
+          .map(
+            (ins) => `
+          <div class="ai-insight-item">
+            <div>
+              <div style="display:flex;justify-content:space-between;align-items:center">
+                <span class="badge badge-ai">${escapeHtml(ins.category)}</span>
+                <span class="badge ${ins.severity === "Critical" ? "badge-danger" : ins.severity === "High" ? "badge-warn" : "badge-success"}">${escapeHtml(ins.severity)}</span>
+              </div>
+              <h4>${escapeHtml(ins.title)}</h4>
+              <p>${escapeHtml(ins.summary)}</p>
+            </div>
+            <div class="ai-insight-foot">
+              <strong class="num" style="font-size:12px;color:#3730a3">Impact: ${fmtCompactCurrency(ins.impact_amount)}</strong>
+              <button class="btn btn-sm btn-primary" data-goto="${escapeHtml(ins.target_module)}">${escapeHtml(ins.recommended_action)} &rarr;</button>
+            </div>
+          </div>`
+          )
+          .join("")}
+      </div>
+    </section>
+
+    <!-- Charts Row -->
+    <section class="grid-2">
+      <div class="card">
+        <div class="card-header">
+          <div><h3 class="card-title">Aging Bucket Distribution</h3><div class="card-subtitle">90+ buckets highlighted in orange/red</div></div>
+        </div>
+        ${renderAgingBucketChart(data.aging_buckets)}
+      </div>
+      <div class="card">
+        <div class="card-header">
+          <div><h3 class="card-title">90+ AR % Trajectory vs. 5.0% Target</h3><div class="card-subtitle">6-month enterprise reduction trend</div></div>
+        </div>
+        ${renderTrendChart(data.monthly_trends)}
+      </div>
+    </section>
+
+    <!-- Breakdown Row -->
+    <section class="grid-2">
+      <div class="card">
+        <div class="card-header"><h3 class="card-title">Top Payers by 90+ AR Exposure</h3></div>
+        ${renderHorizontalBars(data.payer_breakdown, "payer", "ar_90_plus", "#4f46e5")}
+      </div>
+      <div class="card">
+        <div class="card-header"><h3 class="card-title">Top Denial / Status Codes in 90+ AR</h3></div>
+        ${renderHorizontalBars(data.status_breakdown, "status_code", "amount", "#e11d48")}
+      </div>
+    </section>
+
+    <!-- Top AI Next-Best-Action Claims Table -->
+    <section class="card">
+      <div class="card-header">
+        <div>
+          <h3 class="card-title">&#10024; AI Next-Best-Action Workqueue (Top 10 Highest-Leverage Claims)</h3>
+          <div class="card-subtitle">Scored 0-100 by Balance, TFL Window, No-Touch Status &amp; Recovery Probability</div>
+        </div>
+        <button class="btn btn-sm btn-outline" data-goto="high_dollar">View Full Queues &rarr;</button>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>AI Score</th><th>Claim ID</th><th>Client</th><th>Payer</th><th>Age</th>
+              <th>Balance</th><th>Status Code</th><th>AI Next Action</th><th>Est. Recovery</th><th>Quick Actions</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${ai.top_claim_recommendations
+              .slice(0, 10)
+              .map(
+                (c) => `
+              <tr>
+                <td><span class="badge ${c.ai_score >= 80 ? "badge-danger" : "badge-ai"} num">${c.ai_score}/100</span></td>
+                <td><strong>${escapeHtml(c.claim_id)}</strong><div style="font-size:11px;color:#64748b">${escapeHtml(c.ai_rationale)}</div></td>
+                <td>${escapeHtml(c.client_name)}</td>
+                <td>${escapeHtml(c.payer)}</td>
+                <td class="num">${c.aging_days}d ${c.exceeding_tfl ? '<span class="badge badge-danger">TFL Past</span>' : c.nearing_tfl ? `<span class="badge badge-warn">${c.tfl_days_remaining}d TFL</span>` : ""}</td>
+                <td class="num"><strong>${fmtCurrency(c.claim_balance)}</strong></td>
+                <td><span class="badge badge-neutral">${escapeHtml(c.status_code)}</span></td>
+                <td><span class="badge badge-info">${escapeHtml(c.ai_action_code)}</span><div style="font-size:11px;color:#475569;max-width:240px">${escapeHtml(c.ai_recommendation)}</div></td>
+                <td class="num" style="color:#059669;font-weight:700">${fmtCurrency(c.ai_est_recovery)} <span style="font-size:11px;color:#64748b">(${c.ai_recovery_prob}%)</span></td>
+                <td>
+                  <div style="display:flex;gap:5px">
+                    <button class="btn btn-sm btn-outline act-ai-esc" data-claim='${escapeHtml(JSON.stringify({ client_id: c.client_id, client_name: c.client_name, payer: c.payer, claim_id: c.claim_id, balance: c.claim_balance, status_code: c.status_code, tfl_days: c.tfl_days_remaining, nearing_tfl: c.nearing_tfl, exceeding_tfl: c.exceeding_tfl }))}'>AI Escalate</button>
+                    <button class="btn btn-sm btn-ghost act-ai-find" data-claim='${escapeHtml(JSON.stringify({ client_id: c.client_id, claim_id: c.claim_id, balance: c.claim_balance, status_code: c.status_code, payer: c.payer }))}'>+ Finding</button>
+                  </div>
+                </td>
+              </tr>`
+              )
+              .join("")}
+          </tbody>
+        </table>
+      </div>
+    </section>
+  `;
+
+  root.querySelectorAll("[data-goto]").forEach((el) => {
+    el.addEventListener("click", () => switchView(el.dataset.goto));
+  });
+  root.querySelectorAll(".act-ai-esc").forEach((btn) => {
+    btn.addEventListener("click", () => openAiEscalationModal(JSON.parse(btn.dataset.claim)));
+  });
+  root.querySelectorAll(".act-ai-find").forEach((btn) => {
+    btn.addEventListener("click", () => openNewFindingModal(JSON.parse(btn.dataset.claim)));
+  });
+}
+
+/* ==================== 2. LEADERSHIP DASHBOARD ==================== */
+async function renderLeadershipDashboard(root) {
+  const data = await apiFetch("/api/leadership");
+  const s = data.summary;
+
+  root.innerHTML = `
+    <section class="grid-3">
+      <div class="card">
+        <div class="card-header"><h3 class="card-title">100+ Client Compliance Status</h3></div>
+        ${renderComplianceDonut(s.compliant_count, s.watch_count, s.critical_count)}
+      </div>
+      <div class="card">
+        <div class="card-header"><h3 class="card-title">Ops Manager Leaderboard</h3></div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Ops Manager</th><th>Clients</th><th>&le;5%</th><th>90+ AR %</th></tr></thead>
+            <tbody>
+              ${data.ops_scorecard
+                .map(
+                  (o) => `
+                <tr>
+                  <td><strong>${escapeHtml(o.ops_manager)}</strong></td>
+                  <td class="num">${o.clients}</td>
+                  <td class="num">${o.compliant}/${o.clients}</td>
+                  <td><span class="badge ${o.pct_90_plus <= 5 ? "badge-success" : o.pct_90_plus <= 7.5 ? "badge-warn" : "badge-danger"} num">${o.pct_90_plus}%</span></td>
+                </tr>`
+                )
+                .join("")}
+            </tbody>
+          </table>
+        </div>
+      </div>
+      <div class="card">
+        <div class="card-header"><h3 class="card-title">Monthly Enterprise 90+ %</h3></div>
+        ${renderTrendChart(data.monthly_trends)}
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-header">
+        <div>
+          <h3 class="card-title">Enterprise Client Portfolio Matrix (${s.total_clients} Clients)</h3>
+          <div class="card-subtitle">Ranked by 90+ AR exposure — filter to focus on clients above 5.0% target</div>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
+          <input id="lead-search" class="filter-search" placeholder="Filter client or specialty..." />
+          <select id="lead-tier" class="inline-select">
+            <option value="all">All Tiers</option>
+            <option value="above_target">Above 5% Target</option>
+            <option value="critical">Critical (&gt;7.5%)</option>
+            <option value="compliant">Compliant (&le;5%)</option>
+          </select>
+        </div>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Code</th><th>Client Name</th><th>Specialty</th><th>Ops Manager</th>
+              <th>Total AR</th><th>90+ AR</th><th>90+ %</th><th>Gap to 5%</th><th>TFL Risk</th><th>No Touch</th><th>Status</th>
+            </tr>
+          </thead>
+          <tbody id="lead-tbody"></tbody>
+        </table>
+      </div>
+    </section>
+  `;
+
+  const renderRows = () => {
+    const q = (document.getElementById("lead-search").value || "").toLowerCase();
+    const tier = document.getElementById("lead-tier").value;
+    const rows = data.clients.filter((c) => {
+      if (q && !c.client_name.toLowerCase().includes(q) && !c.client_code.toLowerCase().includes(q) && !c.specialty.toLowerCase().includes(q)) return false;
+      if (tier === "above_target" && c.compliance_tier === "Compliant") return false;
+      if (tier === "critical" && c.compliance_tier !== "Critical") return false;
+      if (tier === "compliant" && c.compliance_tier !== "Compliant") return false;
+      return true;
+    });
+    document.getElementById("lead-tbody").innerHTML = rows
+      .map(
+        (c) => `
+      <tr>
+        <td><strong>${escapeHtml(c.client_code)}</strong></td>
+        <td><a href="#" class="lead-drill" data-cid="${c.id}" style="color:#1d4ed8;font-weight:600;text-decoration:none">${escapeHtml(c.client_name)}</a></td>
+        <td>${escapeHtml(c.specialty)}</td>
+        <td>${escapeHtml(c.ops_manager)}</td>
+        <td class="num">${fmtCurrency(c.total_ar)}</td>
+        <td class="num">${fmtCurrency(c.ar_90_plus)}</td>
+        <td class="num"><strong>${c.pct_90_plus}%</strong></td>
+        <td class="num">${c.gap_to_target > 0 ? fmtCurrency(c.gap_to_target) : "$0"}</td>
+        <td class="num">${fmtCompactCurrency(c.tfl_risk_ar)}</td>
+        <td class="num">${fmtCompactCurrency(c.no_touch_ar)}</td>
+        <td><span class="badge ${c.compliance_tier === "Compliant" ? "badge-success" : c.compliance_tier === "Watch" ? "badge-warn" : "badge-danger"}">${c.compliance_tier}</span></td>
+      </tr>`
+      )
+      .join("");
+
+    document.querySelectorAll(".lead-drill").forEach((a) => {
+      a.addEventListener("click", (e) => {
+        e.preventDefault();
+        state.filters.client_id = a.dataset.cid;
+        const sel = document.getElementById("f-client_id");
+        if (sel) sel.value = a.dataset.cid;
+        updateFilterBadge();
+        switchView("dashboard");
+      });
+    });
+  };
+
+  renderRows();
+  document.getElementById("lead-search").addEventListener("input", renderRows);
+  document.getElementById("lead-tier").addEventListener("change", renderRows);
+}
+
+/* ==================== 3, 4, 5. CLAIMS WORKQUEUES (HIGH DOLLAR / NO TOUCH / NEARING TFL) ==================== */
+async function renderClaimsQueue(root, queueType, heading) {
+  const sort = queueType === "high_dollar" ? "claim_balance" : queueType === "tfl_all" ? "tfl" : "aging_days";
+  const q = buildQuery({ ...state.filters, queue: queueType, sort, page_size: 60 });
+  const data = await apiFetch(`/api/claims${q}`);
+  const claims = data.claims || [];
+  const totalBal = claims.reduce((acc, c) => acc + Number(c.claim_balance || 0), 0);
+  const canEdit = hasPerm("edit_claims");
+
+  const bulkBar =
+    queueType === "no_touch" && canEdit
+      ? `
+    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;background:#fffbeb;border:1px solid #fde68a;padding:10px 14px;border-radius:10px">
+      <strong style="font-size:12.5px;color:#92400e">Bulk Assign Selected No-Touch Claims:</strong>
+      <select id="bulk-collector" class="inline-select">
+        <option value="Priya Nair">Priya Nair</option>
+        <option value="Liam Carter">Liam Carter</option>
+        <option value="Sofia Alvarez">Sofia Alvarez</option>
+        <option value="Noah Jenkins">Noah Jenkins</option>
+        <option value="Ananya Sharma">Ananya Sharma</option>
+      </select>
+      <select id="bulk-action" class="inline-select">
+        <option value="">Keep AI/Existing Action</option>
+        ${(state.options?.action_codes || []).map((a) => `<option value="${a}">${a}</option>`).join("")}
+      </select>
+      <button class="btn btn-sm btn-primary" id="bulk-assign-btn">Assign Selected</button>
+    </div>`
+      : "";
+
+  root.innerHTML = `
+    <div class="card">
+      <div class="card-header">
+        <div>
+          <h3 class="card-title">${escapeHtml(heading)}</h3>
+          <div class="card-subtitle">Showing ${claims.length} of ${data.total} claims (${fmtCurrency(totalBal)} displayed) — ordered by AI priority &amp; risk</div>
+        </div>
+      </div>
+      ${bulkBar}
+      <div class="table-wrap" style="margin-top:10px">
+        <table>
+          <thead>
+            <tr>
+              ${queueType === "no_touch" ? '<th><input type="checkbox" id="chk-all-nt"/></th>' : ""}
+              <th>AI Score</th><th>Claim ID</th><th>Client</th><th>Payer</th><th>Age / Bucket</th>
+              <th>Balance</th><th>TFL Window</th><th>Worked By</th><th>Inv Status</th><th>Action Code</th><th>AI Recommendation</th><th>Tools</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${claims
+              .map(
+                (c) => `
+              <tr>
+                ${queueType === "no_touch" ? `<td><input type="checkbox" class="nt-chk" value="${escapeHtml(c.claim_id)}"/></td>` : ""}
+                <td><span class="badge ${c.ai_score >= 80 ? "badge-danger" : "badge-ai"} num">${c.ai_score}</span></td>
+                <td><strong>${escapeHtml(c.claim_id)}</strong><div style="font-size:11px;color:#64748b">${escapeHtml(c.status_code)}</div></td>
+                <td>${escapeHtml(c.client_name)}</td>
+                <td>${escapeHtml(c.payer)}</td>
+                <td class="num">${c.aging_days}d <span class="badge badge-neutral">${escapeHtml(c.aging_bucket)}</span></td>
+                <td class="num"><strong>${fmtCurrency(c.claim_balance)}</strong></td>
+                <td>${
+                  c.exceeding_tfl
+                    ? `<span class="badge badge-danger">Exceeded (${Math.abs(c.tfl_days_remaining)}d)</span>`
+                    : c.nearing_tfl
+                    ? `<span class="badge badge-warn">${c.tfl_days_remaining}d left</span>`
+                    : `<span class="badge badge-neutral">${c.tfl_days_remaining}d</span>`
+                }</td>
+                <td>
+                  <select class="inline-select clm-edit" data-cid="${escapeHtml(c.claim_id)}" data-field="worked_by" ${!canEdit ? "disabled" : ""}>
+                    <option value="">Unassigned</option>
+                    ${["Priya Nair", "Liam Carter", "Sofia Alvarez", "Noah Jenkins", "Ananya Sharma", "Ethan Brooks", "Chloe Bennett", "Marcus Wright"]
+                      .map((w) => `<option value="${w}" ${c.worked_by === w ? "selected" : ""}>${w}</option>`)
+                      .join("")}
+                  </select>
+                </td>
+                <td>
+                  <select class="inline-select clm-edit" data-cid="${escapeHtml(c.claim_id)}" data-field="inventory_status" ${!canEdit ? "disabled" : ""}>
+                    ${(state.options?.inventory_statuses || [])
+                      .map((s) => `<option value="${s}" ${c.inventory_status === s ? "selected" : ""}>${s}</option>`)
+                      .join("")}
+                  </select>
+                </td>
+                <td>
+                  <select class="inline-select clm-edit" data-cid="${escapeHtml(c.claim_id)}" data-field="action_code" ${!canEdit ? "disabled" : ""}>
+                    ${(state.options?.action_codes || [])
+                      .map((a) => `<option value="${a}" ${c.action_code === a ? "selected" : ""}>${a}</option>`)
+                      .join("")}
+                  </select>
+                </td>
+                <td style="max-width:220px;font-size:11.5px;color:#334155"><strong>${escapeHtml(c.ai_action_code)}:</strong> ${escapeHtml(c.ai_recommendation)}</td>
+                <td>
+                  <button class="btn btn-sm btn-outline act-ai-esc" data-claim='${escapeHtml(JSON.stringify({ client_id: c.client_id, client_name: c.client_name, payer: c.payer, claim_id: c.claim_id, balance: c.claim_balance, status_code: c.status_code, tfl_days: c.tfl_days_remaining, nearing_tfl: c.nearing_tfl, exceeding_tfl: c.exceeding_tfl }))}'>Escalate</button>
+                </td>
+              </tr>`
+              )
+              .join("")}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  `;
+
+  root.querySelectorAll(".clm-edit").forEach((sel) => {
+    sel.addEventListener("change", async () => {
+      try {
+        await apiFetch(`/api/claims/${encodeURIComponent(sel.dataset.cid)}`, {
+          method: "PATCH",
+          body: { [sel.dataset.field]: sel.value },
+        });
+        showToast(`Updated ${sel.dataset.cid}`, "success");
+      } catch (err) {
+        showToast(err.message, "error");
+      }
+    });
+  });
+
+  root.querySelectorAll(".act-ai-esc").forEach((btn) => {
+    btn.addEventListener("click", () => openAiEscalationModal(JSON.parse(btn.dataset.claim)));
+  });
+
+  if (queueType === "no_touch") {
+    const chkAll = document.getElementById("chk-all-nt");
+    chkAll?.addEventListener("change", () => {
+      document.querySelectorAll(".nt-chk").forEach((cb) => (cb.checked = chkAll.checked));
+    });
+    document.getElementById("bulk-assign-btn")?.addEventListener("click", async () => {
+      const ids = Array.from(document.querySelectorAll(".nt-chk:checked")).map((c) => c.value);
+      if (!ids.length) return showToast("Select at least one No-Touch claim", "error");
+      const worked_by = document.getElementById("bulk-collector").value;
+      const action_code = document.getElementById("bulk-action").value;
+      await apiFetch("/api/claims/bulk-assign", {
+        method: "POST",
+        body: { claim_ids: ids, worked_by, inventory_status: "In Progress", action_code },
+      });
+      showToast(`Assigned ${ids.length} claims to ${worked_by}`, "success");
+      renderCurrentView();
+    });
+  }
+}
+
+/* ==================== 6. FINDINGS MANAGEMENT ==================== */
+async function renderFindings(root) {
+  const data = await apiFetch("/api/findings");
+  const canManage = hasPerm("manage_findings");
+  root.innerHTML = `
+    <div class="card">
+      <div class="card-header">
+        <div><h3 class="card-title">Findings Management</h3><div class="card-subtitle">Audit &amp; AI-detected 90+ AR findings</div></div>
+        ${canManage ? `<button class="btn btn-primary" id="new-finding-btn">+ New Finding</button>` : ""}
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Code</th><th>Client</th><th>Title</th><th>Category</th><th>Severity</th><th>AR Impact</th><th>Owner</th><th>Status</th></tr></thead>
+          <tbody>
+            ${data.findings
+              .map(
+                (f) => `
+              <tr>
+                <td><strong>${escapeHtml(f.finding_code)}</strong> ${f.ai_generated ? '<span class="badge badge-ai">AI</span>' : ""}</td>
+                <td>${escapeHtml(f.client_name)}</td>
+                <td><strong>${escapeHtml(f.title)}</strong><div style="font-size:11px;color:#64748b">${escapeHtml(f.description)}</div></td>
+                <td>${escapeHtml(f.category)}</td>
+                <td><span class="badge ${f.severity === "Critical" ? "badge-danger" : f.severity === "High" ? "badge-warn" : "badge-info"}">${escapeHtml(f.severity)}</span></td>
+                <td class="num"><strong>${fmtCurrency(f.ar_impact)}</strong></td>
+                <td>${escapeHtml(f.owner)}</td>
+                <td>
+                  <select class="inline-select fnd-status" data-id="${f.id}" ${!canManage ? "disabled" : ""}>
+                    ${["Open", "In Progress", "Escalated", "Resolved"].map((s) => `<option ${f.status === s ? "selected" : ""}>${s}</option>`).join("")}
+                  </select>
+                </td>
+              </tr>`
+              )
+              .join("")}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  `;
+  document.getElementById("new-finding-btn")?.addEventListener("click", () => openNewFindingModal());
+  root.querySelectorAll(".fnd-status").forEach((s) =>
+    s.addEventListener("change", async () => {
+      await apiFetch(`/api/findings/${s.dataset.id}`, { method: "PATCH", body: { status: s.value } });
+      showToast("Finding status updated", "success");
+    })
+  );
+}
+
+/* ==================== 7. RCA MANAGEMENT ==================== */
+async function renderRcas(root) {
+  const data = await apiFetch("/api/rcas");
+  const canManage = hasPerm("manage_rcas");
+  root.innerHTML = `
+    <div class="card">
+      <div class="card-header">
+        <div><h3 class="card-title">Root Cause Analysis (RCA) Register</h3><div class="card-subtitle">5-Why systemic root causes &amp; preventive controls</div></div>
+        ${canManage ? `<button class="btn btn-primary" id="new-rca-btn">+ New RCA</button>` : ""}
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>RCA Code</th><th>Client</th><th>Payer</th><th>Root Cause</th><th>5-Why &amp; Corrective Plan</th><th>Owner</th><th>Target</th><th>Status</th></tr></thead>
+          <tbody>
+            ${data.rcas
+              .map(
+                (r) => `
+              <tr>
+                <td><strong>${escapeHtml(r.rca_code)}</strong></td>
+                <td>${escapeHtml(r.client_name)}</td>
+                <td>${escapeHtml(r.payer)}</td>
+                <td><span class="badge badge-info">${escapeHtml(r.root_cause_category)}</span></td>
+                <td style="max-width:340px"><div><strong>Why:</strong> ${escapeHtml(r.why_summary)}</div><div style="color:#065f46;margin-top:3px"><strong>Plan:</strong> ${escapeHtml(r.corrective_plan)}</div></td>
+                <td>${escapeHtml(r.owner)}</td>
+                <td class="num">${escapeHtml(r.target_date)}</td>
+                <td>
+                  <select class="inline-select rca-status" data-id="${r.id}" ${!canManage ? "disabled" : ""}>
+                    ${["In Review", "Approved", "Implemented"].map((s) => `<option ${r.status === s ? "selected" : ""}>${s}</option>`).join("")}
+                  </select>
+                </td>
+              </tr>`
+              )
+              .join("")}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  `;
+  document.getElementById("new-rca-btn")?.addEventListener("click", openNewRcaModal);
+  root.querySelectorAll(".rca-status").forEach((s) =>
+    s.addEventListener("change", async () => {
+      await apiFetch(`/api/rcas/${s.dataset.id}`, { method: "PATCH", body: { status: s.value } });
+      showToast("RCA status updated", "success");
+    })
+  );
+}
+
+/* ==================== 8. ACTION TRACKER ==================== */
+async function renderActions(root) {
+  const data = await apiFetch("/api/actions");
+  const canManage = hasPerm("manage_actions");
+  root.innerHTML = `
+    <div class="card">
+      <div class="card-header">
+        <div><h3 class="card-title">Action Tracker</h3><div class="card-subtitle">SLA-tracked corrective actions &amp; expected AR recovery</div></div>
+        ${canManage ? `<button class="btn btn-primary" id="new-action-btn">+ New Action</button>` : ""}
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Action ID</th><th>Client</th><th>Title</th><th>Type</th><th>Priority</th><th>Owner</th><th>Due Date</th><th>Exp. Recovery</th><th>Status</th></tr></thead>
+          <tbody>
+            ${data.actions
+              .map(
+                (a) => `
+              <tr>
+                <td><strong>${escapeHtml(a.action_code_ref)}</strong></td>
+                <td>${escapeHtml(a.client_name)}</td>
+                <td><strong>${escapeHtml(a.title)}</strong></td>
+                <td>${escapeHtml(a.action_type)}</td>
+                <td><span class="badge ${a.priority === "Critical" ? "badge-danger" : a.priority === "High" ? "badge-warn" : "badge-neutral"}">${escapeHtml(a.priority)}</span></td>
+                <td>${escapeHtml(a.owner)}</td>
+                <td class="num">${escapeHtml(a.due_date)}</td>
+                <td class="num"><strong>${fmtCurrency(a.expected_recovery)}</strong></td>
+                <td>
+                  <select class="inline-select act-status" data-id="${a.id}" ${!canManage ? "disabled" : ""}>
+                    ${["Open", "In Progress", "Completed"].map((s) => `<option ${a.status === s ? "selected" : ""}>${s}</option>`).join("")}
+                  </select>
+                </td>
+              </tr>`
+              )
+              .join("")}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  `;
+  document.getElementById("new-action-btn")?.addEventListener("click", openNewActionModal);
+  root.querySelectorAll(".act-status").forEach((s) =>
+    s.addEventListener("change", async () => {
+      await apiFetch(`/api/actions/${s.dataset.id}`, { method: "PATCH", body: { status: s.value } });
+      showToast("Action status updated", "success");
+    })
+  );
+}
+
+/* ==================== 9. RECOVERY TRACKER ==================== */
+async function renderRecoveries(root) {
+  const data = await apiFetch("/api/recoveries");
+  const sum = data.summary;
+  const canManage = hasPerm("manage_recoveries");
+
+  root.innerHTML = `
+    <section class="grid-3">
+      <div class="kpi-card status-success"><div class="kpi-label">Total Recovered</div><div class="kpi-value num">${fmtCurrency(sum.total_recovered)}</div><div class="kpi-sub">Realized 90+ AR cash</div></div>
+      <div class="kpi-card"><div class="kpi-label">Expected Recovery</div><div class="kpi-value num">${fmtCurrency(sum.total_expected)}</div><div class="kpi-sub">Target remittance pool</div></div>
+      <div class="kpi-card status-ai"><div class="kpi-label">Recovery Yield %</div><div class="kpi-value num">${sum.recovery_pct}%</div><div class="kpi-sub">Realized / Expected</div></div>
+    </section>
+
+    <section class="grid-12-7-5">
+      <div class="card">
+        <div class="card-header">
+          <h3 class="card-title">Recovery Postings Ledger</h3>
+          ${canManage ? `<button class="btn btn-primary" id="new-rec-btn">+ Post Recovery</button>` : ""}
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Code</th><th>Date</th><th>Client</th><th>Payer</th><th>Collector</th><th>Channel</th><th>Expected</th><th>Recovered</th></tr></thead>
+            <tbody>
+              ${data.recoveries
+                .map(
+                  (r) => `
+                <tr>
+                  <td><strong>${escapeHtml(r.recovery_code)}</strong></td>
+                  <td class="num">${escapeHtml(r.recovery_date)}</td>
+                  <td>${escapeHtml(r.client_name)}</td>
+                  <td>${escapeHtml(r.payer)}</td>
+                  <td>${escapeHtml(r.collector)}</td>
+                  <td><span class="badge badge-info">${escapeHtml(r.recovery_channel)}</span></td>
+                  <td class="num">${fmtCurrency(r.expected_amount)}</td>
+                  <td class="num" style="color:#059669;font-weight:700">${fmtCurrency(r.recovered_amount)}</td>
+                </tr>`
+                )
+                .join("")}
+            </tbody>
+          </table>
+        </div>
+      </div>
+      <div class="card">
+        <div class="card-header"><h3 class="card-title">Recovery by Channel</h3></div>
+        ${renderHorizontalBars(sum.by_channel, "channel", "amount", "#059669")}
+      </div>
+    </section>
+  `;
+  document.getElementById("new-rec-btn")?.addEventListener("click", openNewRecoveryModal);
+}
+
+/* ==================== 10. EMAIL ESCALATION REPOSITORY ==================== */
+async function renderEscalations(root) {
+  const data = await apiFetch("/api/escalations");
+  const canSend = hasPerm("send_escalations");
+
+  root.innerHTML = `
+    <div class="card">
+      <div class="card-header">
+        <div><h3 class="card-title">Email Escalation Repository</h3><div class="card-subtitle">Tracked payer &amp; client escalations with AI email drafting</div></div>
+        ${canSend ? `<button class="btn btn-ai" id="new-esc-btn">&#10024; Compose AI Escalation</button>` : ""}
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Code</th><th>Client</th><th>Payer</th><th>Level</th><th>Subject</th><th>AR at Risk</th><th>SLA Due</th><th>Status</th><th>Preview</th></tr></thead>
+          <tbody>
+            ${data.escalations
+              .map(
+                (e) => `
+              <tr>
+                <td><strong>${escapeHtml(e.escalation_code)}</strong></td>
+                <td>${escapeHtml(e.client_name)}</td>
+                <td>${escapeHtml(e.payer)}</td>
+                <td><span class="badge ${e.escalation_level.includes("3") ? "badge-danger" : "badge-warn"}">${escapeHtml(e.escalation_level)}</span></td>
+                <td><strong>${escapeHtml(e.subject)}</strong><div style="font-size:11px;color:#64748b">To: ${escapeHtml(e.recipient_email)}</div></td>
+                <td class="num"><strong>${fmtCurrency(e.ar_at_risk)}</strong></td>
+                <td class="num">${escapeHtml(e.sla_due_date)}</td>
+                <td>
+                  <select class="inline-select esc-status" data-id="${e.id}" ${!canSend ? "disabled" : ""}>
+                    ${["Sent", "Awaiting Response", "Escalated", "Resolved"].map((s) => `<option ${e.status === s ? "selected" : ""}>${s}</option>`).join("")}
+                  </select>
+                </td>
+                <td><button class="btn btn-sm btn-outline view-esc-btn" data-esc='${escapeHtml(JSON.stringify(e))}'>View Email</button></td>
+              </tr>`
+              )
+              .join("")}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  `;
+
+  document.getElementById("new-esc-btn")?.addEventListener("click", () => openAiEscalationModal({}));
+  root.querySelectorAll(".esc-status").forEach((s) =>
+    s.addEventListener("change", async () => {
+      await apiFetch(`/api/escalations/${s.dataset.id}`, { method: "PATCH", body: { status: s.value } });
+      showToast("Escalation status updated", "success");
+    })
+  );
+  root.querySelectorAll(".view-esc-btn").forEach((b) =>
+    b.addEventListener("click", () => {
+      const e = JSON.parse(b.dataset.esc);
+      openModal(
+        `Escalation ${e.escalation_code}`,
+        `<div style="font-size:13px">
+          <p><strong>To:</strong> ${escapeHtml(e.recipient_email)} (${escapeHtml(e.recipient_role)})</p>
+          <p><strong>Subject:</strong> ${escapeHtml(e.subject)}</p>
+          <pre style="white-space:pre-wrap;background:#f8fafc;border:1px solid #e2e8f0;padding:12px;border-radius:8px;font-family:inherit">${escapeHtml(e.email_body)}</pre>
+        </div>`
+      );
+    })
+  );
+}
+
+/* ==================== 11. AGING UPLOAD ==================== */
+async function renderAgingUpload(root) {
+  const data = await apiFetch("/api/aging-uploads");
+  const canUpload = hasPerm("upload_aging");
+
+  root.innerHTML = `
+    <section class="grid-12-7-5">
+      <div class="card">
+        <div class="card-header">
+          <div><h3 class="card-title">Upload Aging Report (CSV / TSV / Excel .xlsx)</h3><div class="card-subtitle">Upserts claims and immediately refreshes dashboards &amp; AI recommendations</div></div>
+          <button class="btn btn-sm btn-outline" id="dl-sample-csv">Download Sample CSV Template</button>
+        </div>
+        ${
+          canUpload
+            ? `
+          <div style="background:#ecfdf5;border:1px solid #a7f3d0;color:#065f46;padding:10px 12px;border-radius:8px;font-size:12px;margin-bottom:12px">
+            <strong>PHI Guard Active:</strong> This portal does not collect or store Patient Names, DOB, SSN, MRN, Member/Subscriber IDs, or patient contact details. Any patient PHI columns present in uploaded files are automatically stripped before ingestion.
+          </div>
+          <div style="margin-bottom:12px">
+            <label style="font-size:12px;font-weight:600;color:#475569">Default Client (used if file omits Client column)</label>
+            <select id="upload-client-id" class="input" style="margin-top:4px">
+              <option value="">Auto-detect from file Client / Client Code column</option>
+              ${(state.options?.clients || []).map((c) => `<option value="${c.id}">${escapeHtml(c.client_code)} — ${escapeHtml(c.client_name)}</option>`).join("")}
+            </select>
+          </div>
+          <div class="dropzone" id="dropzone">
+            <input type="file" id="aging-file-input" accept=".csv,.tsv,.xlsx" class="hidden" />
+            <div style="font-size:28px;margin-bottom:6px">&#8679;</div>
+            <strong>Click to select or drag &amp; drop Aging Report (.csv, .tsv, .xlsx)</strong>
+            <div style="font-size:12px;color:#64748b;margin-top:4px">Supports Claim ID, Payer, Aging Days, Aging Bucket, Claim Balance, Worked By, Priority, Inventory Status, Action Code, Status Code, Nearing TFL, Exceeding TFL</div>
+          </div>
+          <div id="upload-result-box" style="margin-top:12px"></div>
+        `
+            : `<p class="badge badge-warn">Your role (${escapeHtml(state.role)}) does not have Aging Upload permission.</p>`
+        }
+      </div>
+
+      <div class="card">
+        <div class="card-header"><h3 class="card-title">Supported BRD Column Mapping</h3></div>
+        <div style="display:flex;flex-wrap:wrap;gap:6px">
+          ${[
+            "Claim ID", "Client / Client Code", "Payer", "Provider", "Location", "DOS",
+            "Billed Amount", "Claim Balance", "Aging Days", "Aging Bucket", "Worked By",
+            "Priority", "Inventory Status", "Action Code", "Status Code", "Nearing TFL", "Exceeding TFL",
+          ]
+            .map((col) => `<span class="badge badge-info">&#10003; ${col}</span>`)
+            .join("")}
+        </div>
+        <div style="margin-top:12px;font-size:12px;color:#64748b">
+          <strong>Auto-Stripped Patient PHI Columns:</strong> Patient Name, DOB, SSN, MRN, Member/Subscriber ID, Address, Phone, Email, Guarantor, and Admit/Discharge Dates.
+        </div>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-header"><h3 class="card-title">Upload Batch History</h3></div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Batch Code</th><th>File Name</th><th>Client Scope</th><th>Uploaded By</th><th>Rows</th><th>Inserted / Updated</th><th>Total AR</th><th>90+ AR</th><th>Date</th></tr></thead>
+          <tbody>
+            ${data.uploads
+              .map(
+                (u) => `
+              <tr>
+                <td><strong>${escapeHtml(u.batch_code)}</strong></td>
+                <td>${escapeHtml(u.file_name)}</td>
+                <td>${escapeHtml(u.client_name)}</td>
+                <td>${escapeHtml(u.uploaded_by)}</td>
+                <td class="num">${u.total_rows}</td>
+                <td class="num">${u.inserted_rows} / ${u.updated_rows}</td>
+                <td class="num">${fmtCurrency(u.total_ar_amount)}</td>
+                <td class="num"><strong>${fmtCurrency(u.ar_90_plus_amount)}</strong></td>
+                <td class="num">${escapeHtml(u.uploaded_at)}</td>
+              </tr>`
+              )
+              .join("")}
+          </tbody>
+        </table>
+      </div>
+    </section>
+  `;
+
+  document.getElementById("dl-sample-csv")?.addEventListener("click", () => {
+    const csv = [
+      "Claim ID,Client Code,Payer,Provider,Location,DOS,Billed Amount,Claim Balance,Aging Days,Aging Bucket,Worked By,Priority,Inventory Status,Action Code,Status Code,Nearing TFL,Exceeding TFL",
+      "CLM-UPL-9001,CLT-001,UnitedHealthcare,Dr. Elena Vance,Main Campus Clinic,2026-07-15,18500,14200,146,121-180,,Critical,No Touch,AUTH_RETRO,CO-197 Pre-Auth,Yes,No",
+      "CLM-UPL-9002,CLT-001,Aetna,Dr. Marcus Thorne,North Surgical Pavilion,2026-05-10,9800,7450,212,180+,Priya Nair,Critical,Escalated,ESC_PAYER,CO-50 Med Necessity,No,Yes",
+      "CLM-UPL-9003,CLT-002,BlueCross BlueShield,Dr. Aisha Rahman,Downtown Outpatient,2026-08-22,4200,3100,108,91-120,Liam Carter,High,In Progress,REBILL,CO-16 Missing Info,No,No",
+    ].join("\n");
+    const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "sample_aging_upload.csv";
+    a.click();
+    URL.revokeObjectURL(url);
+  });
+
+  const dz = document.getElementById("dropzone");
+  const inp = document.getElementById("aging-file-input");
+  if (dz && inp) {
+    dz.addEventListener("click", () => inp.click());
+    dz.addEventListener("dragover", (e) => {
+      e.preventDefault();
+      dz.classList.add("dragover");
+    });
+    dz.addEventListener("dragleave", () => dz.classList.remove("dragover"));
+    dz.addEventListener("drop", (e) => {
+      e.preventDefault();
+      dz.classList.remove("dragover");
+      if (e.dataTransfer.files?.[0]) handleUploadFile(e.dataTransfer.files[0]);
+    });
+    inp.addEventListener("change", () => {
+      if (inp.files?.[0]) handleUploadFile(inp.files[0]);
+    });
+  }
+}
+
+async function handleUploadFile(file) {
+  const box = document.getElementById("upload-result-box");
+  box.innerHTML = `<span class="badge badge-info">Uploading &amp; parsing ${escapeHtml(file.name)}...</span>`;
+  const buf = await file.arrayBuffer();
+  const bytes = new Uint8Array(buf);
+  let bin = "";
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  const b64 = btoa(bin);
+  const clientId = document.getElementById("upload-client-id")?.value || "";
+  try {
+    const res = await apiFetch("/api/aging-uploads", {
+      method: "POST",
+      body: {
+        file_name: file.name,
+        content_base64: b64,
+        client_id: clientId || null,
+      },
+    });
+    const strippedMsg = res.phi_columns_stripped?.length
+      ? ` (PHI Guard stripped: ${res.phi_columns_stripped.join(", ")})`
+      : "";
+    showToast(`Imported ${res.inserted_rows} new, ${res.updated_rows} updated claims${strippedMsg}`, "success");
+    await renderCurrentView();
+  } catch (err) {
+    box.innerHTML = `<span class="badge badge-danger">${escapeHtml(err.message)}</span>`;
+    showToast(err.message, "error");
+  }
+}
+
+/* ==================== 12. CLIENT MASTER ==================== */
+async function renderClients(root) {
+  const data = await apiFetch("/api/clients");
+  const canManage = hasPerm("manage_clients");
+
+  root.innerHTML = `
+    <div class="card">
+      <div class="card-header">
+        <div><h3 class="card-title">Client Master (${data.total} Clients)</h3><div class="card-subtitle">Enterprise healthcare RCM client registry &amp; thresholds</div></div>
+        <div style="display:flex;gap:8px">
+          <input id="clt-search" class="filter-search" placeholder="Search client code or name..." />
+          ${canManage ? `<button class="btn btn-primary" id="new-client-btn">+ Add Client</button>` : ""}
+        </div>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Code</th><th>Client Name</th><th>Specialty</th><th>Region</th><th>Ops Manager</th><th>Supervisor</th><th>High Dollar</th><th>Total AR</th><th>90+ %</th><th>Status</th></tr></thead>
+          <tbody id="clt-tbody"></tbody>
+        </table>
+      </div>
+    </div>
+  `;
+
+  const draw = () => {
+    const q = (document.getElementById("clt-search").value || "").toLowerCase();
+    const list = data.clients.filter((c) => !q || c.client_name.toLowerCase().includes(q) || c.client_code.toLowerCase().includes(q));
+    document.getElementById("clt-tbody").innerHTML = list
+      .map(
+        (c) => `
+      <tr>
+        <td><strong>${escapeHtml(c.client_code)}</strong></td>
+        <td><strong>${escapeHtml(c.client_name)}</strong></td>
+        <td>${escapeHtml(c.specialty)}</td>
+        <td>${escapeHtml(c.region)}</td>
+        <td>${escapeHtml(c.ops_manager)}</td>
+        <td>${escapeHtml(c.supervisor)}</td>
+        <td class="num">${fmtCurrency(c.high_dollar_threshold)}</td>
+        <td class="num">${fmtCurrency(c.total_ar)}</td>
+        <td><span class="badge ${c.pct_90_plus <= 5 ? "badge-success" : c.pct_90_plus <= 7.5 ? "badge-warn" : "badge-danger"} num">${c.pct_90_plus}%</span></td>
+        <td><span class="badge badge-info">${escapeHtml(c.status)}</span></td>
+      </tr>`
+      )
+      .join("");
+  };
+  draw();
+  document.getElementById("clt-search").addEventListener("input", draw);
+  document.getElementById("new-client-btn")?.addEventListener("click", openNewClientModal);
+}
+
+/* ==================== AUDIT TRAIL ==================== */
+async function renderAuditTrail(root) {
+  const data = await apiFetch("/api/audit-logs");
+  root.innerHTML = `
+    <div class="card">
+      <div class="card-header"><h3 class="card-title">Governance &amp; Audit Trail</h3></div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Timestamp</th><th>Actor</th><th>Role</th><th>Module</th><th>Action</th><th>Entity Ref</th><th>Details</th></tr></thead>
+          <tbody>
+            ${data.logs
+              .map(
+                (l) => `
+              <tr>
+                <td class="num">${escapeHtml(l.created_at)}</td>
+                <td><strong>${escapeHtml(l.actor_name)}</strong></td>
+                <td><span class="badge badge-neutral">${escapeHtml(l.actor_role)}</span></td>
+                <td>${escapeHtml(l.module)}</td>
+                <td><span class="badge badge-info">${escapeHtml(l.action)}</span></td>
+                <td>${escapeHtml(l.entity_ref)}</td>
+                <td>${escapeHtml(l.details)}</td>
+              </tr>`
+              )
+              .join("")}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  `;
+}
+
+/* ==================== MODALS & AI COPILOT ==================== */
+function openModal(title, html) {
+  document.getElementById("modal-title").textContent = title;
+  document.getElementById("modal-body").innerHTML = html;
+  document.getElementById("modal-backdrop").classList.remove("hidden");
+}
+function closeModal() {
+  document.getElementById("modal-backdrop").classList.add("hidden");
+}
+
+function clientOptionsHtml(selectedId = "") {
+  return (state.options?.clients || [])
+    .map((c) => `<option value="${c.id}" ${String(c.id) === String(selectedId) ? "selected" : ""}>${escapeHtml(c.client_code)} — ${escapeHtml(c.client_name)}</option>`)
+    .join("");
+}
+
+function openNewClientModal() {
+  openModal(
+    "Add New Client",
+    `<form id="frm-client" class="form-grid">
+      <div class="form-group"><label>Client Code</label><input name="client_code" placeholder="CLT-106" required/></div>
+      <div class="form-group"><label>Client Name</label><input name="client_name" placeholder="NovaCare Health Group" required/></div>
+      <div class="form-group"><label>Specialty</label><input name="specialty" value="Multi-Specialty"/></div>
+      <div class="form-group"><label>Region</label><input name="region" value="Southwest"/></div>
+      <div class="form-group"><label>Ops Manager</label><input name="ops_manager" value="Maya Patel"/></div>
+      <div class="form-group"><label>High Dollar Threshold ($)</label><input name="high_dollar_threshold" type="number" value="5000"/></div>
+      <div class="form-group full"><button class="btn btn-primary" type="submit">Create Client</button></div>
+    </form>`
+  );
+  document.getElementById("frm-client").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const fd = Object.fromEntries(new FormData(e.target).entries());
+    await apiFetch("/api/clients", { method: "POST", body: fd });
+    closeModal();
+    await loadFilterOptions();
+    showToast("Client added to Client Master", "success");
+    renderCurrentView();
+  });
+}
+
+function openNewFindingModal(prefill = {}) {
+  openModal(
+    "Create Finding",
+    `<form id="frm-finding" class="form-grid">
+      <div class="form-group full"><label>Client</label><select name="client_id" required>${clientOptionsHtml(prefill.client_id || "")}</select></div>
+      <div class="form-group full"><label>Finding Title</label><input name="title" value="${prefill.claim_id ? `AI Risk Audit: ${escapeHtml(prefill.claim_id)} (${escapeHtml(prefill.status_code || "")})` : ""}" required/></div>
+      <div class="form-group"><label>Claim ID (Optional)</label><input name="claim_id" value="${escapeHtml(prefill.claim_id || "")}"/></div>
+      <div class="form-group"><label>AR Impact ($)</label><input name="ar_impact" type="number" step="0.01" value="${prefill.balance || 15000}"/></div>
+      <div class="form-group"><label>Category</label><input name="category" value="Timely Filing"/></div>
+      <div class="form-group"><label>Severity</label><select name="severity"><option>Critical</option><option>High</option><option>Medium</option></select></div>
+      <div class="form-group full"><label>Description</label><textarea name="description" rows="2">${prefill.payer ? `Flagged for ${escapeHtml(prefill.payer)} 90+ AR follow-up.` : ""}</textarea></div>
+      <div class="form-group full"><button class="btn btn-primary" type="submit">Save Finding</button></div>
+    </form>`
+  );
+  document.getElementById("frm-finding").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const fd = Object.fromEntries(new FormData(e.target).entries());
+    fd.ai_generated = Boolean(prefill.claim_id);
+    await apiFetch("/api/findings", { method: "POST", body: fd });
+    closeModal();
+    showToast("Finding created", "success");
+    renderCurrentView();
+  });
+}
+
+function openNewRcaModal() {
+  openModal(
+    "Create Root Cause Analysis (RCA)",
+    `<form id="frm-rca" class="form-grid">
+      <div class="form-group"><label>Client</label><select name="client_id" required>${clientOptionsHtml()}</select></div>
+      <div class="form-group"><label>Payer</label><input name="payer" value="UnitedHealthcare" required/></div>
+      <div class="form-group full"><label>Root Cause Category</label><input name="root_cause_category" placeholder="Prior Auth Workflow Gap" required/></div>
+      <div class="form-group full"><label>5-Why Summary</label><textarea name="why_summary" rows="2" required></textarea></div>
+      <div class="form-group full"><label>Corrective Plan</label><textarea name="corrective_plan" rows="2" required></textarea></div>
+      <div class="form-group full"><button class="btn btn-primary" type="submit">Save RCA</button></div>
+    </form>`
+  );
+  document.getElementById("frm-rca").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    await apiFetch("/api/rcas", { method: "POST", body: Object.fromEntries(new FormData(e.target).entries()) });
+    closeModal();
+    showToast("RCA logged", "success");
+    renderCurrentView();
+  });
+}
+
+function openNewActionModal() {
+  openModal(
+    "Create Action Item",
+    `<form id="frm-action" class="form-grid">
+      <div class="form-group full"><label>Client</label><select name="client_id" required>${clientOptionsHtml()}</select></div>
+      <div class="form-group full"><label>Action Title</label><input name="title" required/></div>
+      <div class="form-group"><label>Action Type</label><input name="action_type" value="Payer Escalation"/></div>
+      <div class="form-group"><label>Priority</label><select name="priority"><option>Critical</option><option>High</option><option>Medium</option></select></div>
+      <div class="form-group"><label>Owner</label><input name="owner" value="Priya Nair"/></div>
+      <div class="form-group"><label>Due Date</label><input name="due_date" type="date" value="2026-12-18"/></div>
+      <div class="form-group full"><label>Expected Recovery ($)</label><input name="expected_recovery" type="number" value="25000"/></div>
+      <div class="form-group full"><button class="btn btn-primary" type="submit">Create Action</button></div>
+    </form>`
+  );
+  document.getElementById("frm-action").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    await apiFetch("/api/actions", { method: "POST", body: Object.fromEntries(new FormData(e.target).entries()) });
+    closeModal();
+    showToast("Action created", "success");
+    renderCurrentView();
+  });
+}
+
+function openNewRecoveryModal() {
+  openModal(
+    "Post Recovery Payment",
+    `<form id="frm-rec" class="form-grid">
+      <div class="form-group"><label>Client</label><select name="client_id" required>${clientOptionsHtml()}</select></div>
+      <div class="form-group"><label>Payer</label><input name="payer" value="UnitedHealthcare" required/></div>
+      <div class="form-group"><label>Collector</label><input name="collector" value="Priya Nair"/></div>
+      <div class="form-group"><label>Channel</label><select name="recovery_channel"><option>Payer Appeal Won</option><option>Electronic Rebill</option><option>Payer Rep Escalation</option><option>Retro-Auth Approved</option></select></div>
+      <div class="form-group"><label>Expected ($)</label><input name="expected_amount" type="number" step="0.01" value="12000"/></div>
+      <div class="form-group"><label>Recovered ($)</label><input name="recovered_amount" type="number" step="0.01" value="11400" required/></div>
+      <div class="form-group full"><button class="btn btn-success" type="submit">Post Recovery</button></div>
+    </form>`
+  );
+  document.getElementById("frm-rec").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    await apiFetch("/api/recoveries", { method: "POST", body: Object.fromEntries(new FormData(e.target).entries()) });
+    closeModal();
+    showToast("Recovery posted", "success");
+    renderCurrentView();
+  });
+}
+
+async function openAiEscalationModal(prefill = {}) {
+  const draft = await apiFetch("/api/ai/draft-escalation", {
+    method: "POST",
+    body: {
+      client_name: prefill.client_name || state.options?.clients?.[0]?.client_name || "Selected Client",
+      payer: prefill.payer || "UnitedHealthcare",
+      claim_id: prefill.claim_id || "",
+      balance: prefill.balance || 15000,
+      status_code: prefill.status_code || "CO-50 Med Necessity",
+      tfl_days: prefill.tfl_days ?? 14,
+      nearing_tfl: prefill.nearing_tfl ?? true,
+      exceeding_tfl: prefill.exceeding_tfl ?? false,
+    },
+  });
+
+  openModal(
+    "\u2728 AI-Drafted Email Escalation",
+    `<form id="frm-esc" class="form-grid">
+      <div class="form-group"><label>Client</label><select name="client_id" required>${clientOptionsHtml(prefill.client_id || "")}</select></div>
+      <div class="form-group"><label>Payer</label><input name="payer" value="${escapeHtml(prefill.payer || "UnitedHealthcare")}" required/></div>
+      <div class="form-group"><label>Recipient Email</label><input name="recipient_email" value="provider.relations@payer-ops.example" required/></div>
+      <div class="form-group"><label>Escalation Level</label><input name="escalation_level" value="${escapeHtml(draft.level)}"/></div>
+      <div class="form-group"><label>Claim ID</label><input name="claim_id" value="${escapeHtml(prefill.claim_id || "")}"/></div>
+      <div class="form-group"><label>AR at Risk ($)</label><input name="ar_at_risk" type="number" step="0.01" value="${prefill.balance || 15000}"/></div>
+      <div class="form-group full"><label>Subject</label><input name="subject" value="${escapeHtml(draft.subject)}" required/></div>
+      <div class="form-group full"><label>AI-Generated Escalation Body</label><textarea name="email_body" rows="7" required>${escapeHtml(draft.body)}</textarea></div>
+      <div class="form-group full"><button class="btn btn-ai" type="submit">Log &amp; Send Escalation</button></div>
+    </form>`
+  );
+  document.getElementById("frm-esc").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    await apiFetch("/api/escalations", { method: "POST", body: Object.fromEntries(new FormData(e.target).entries()) });
+    closeModal();
+    showToast("Escalation logged in repository", "success");
+    if (state.currentView === "escalations") renderCurrentView();
+  });
+}
+
+async function sendAiQuery(question) {
+  const log = document.getElementById("ai-chat-log");
+  const uMsg = document.createElement("div");
+  uMsg.className = "ai-msg user";
+  uMsg.textContent = question;
+  log.appendChild(uMsg);
+  log.scrollTop = log.scrollHeight;
+
+  try {
+    const res = await apiFetch("/api/ai/query", {
+      method: "POST",
+      body: { question, filters: state.filters },
+    });
+    const bMsg = document.createElement("div");
+    bMsg.className = "ai-msg bot";
+    bMsg.textContent = res.answer;
+    log.appendChild(bMsg);
+    log.scrollTop = log.scrollHeight;
+  } catch (err) {
+    showToast(err.message, "error");
+  }
+}
+
+async function downloadExport(endpoint) {
+  const q = buildQuery(state.filters);
+  const res = await fetch(`${endpoint}${q}`, {
+    headers: { "X-Role": state.role, "X-Actor": state.actor },
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    return showToast(err.error || "Export failed", "error");
+  }
+  const blob = await res.blob();
+  const cd = res.headers.get("Content-Disposition") || "";
+  const match = cd.match(/filename="([^"]+)"/);
+  const filename = match ? match[1] : "export";
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  a.click();
+  URL.revokeObjectURL(url);
+  showToast(`Downloaded ${filename}`, "success");
+}
+
+init();

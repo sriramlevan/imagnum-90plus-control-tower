@@ -1,7 +1,10 @@
 /** API & RBAC client for iMagnum 90+ AR Control Tower */
 
+// Clear any legacy persistent token so copying URL to a new tab always requires login
+try { localStorage.removeItem("ct_token"); } catch {}
+
 export const state = {
-  token: localStorage.getItem("ct_token") || "",
+  token: sessionStorage.getItem("ct_token") || "",
   role: "Administrator",
   actor: "Sriram Levan",
   permissions: [],

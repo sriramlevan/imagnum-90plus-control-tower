@@ -56,7 +56,7 @@ async function init() {
       return;
     } catch {
       state.token = "";
-      localStorage.removeItem("ct_token");
+      sessionStorage.removeItem("ct_token");
     }
   }
   showLoginScreen();
@@ -68,12 +68,21 @@ async function loadAuthConfig() {
     state.envMode = cfg.env_mode || "uat";
     const demoBox = document.getElementById("login-demo-box");
     const badge = document.getElementById("login-env-badge");
+    const topBadge = document.getElementById("topbar-env-badge");
     if (cfg.show_demo_logins) {
       demoBox?.classList.remove("hidden");
-      if (badge) badge.innerHTML = `<span class="badge badge-info">UAT Environment (Sample Data)</span>`;
+      if (badge) badge.innerHTML = `<span class="badge badge-warn">UAT Environment (Sample Data)</span>`;
+      if (topBadge) {
+        topBadge.className = "badge badge-warn";
+        topBadge.textContent = "UAT • SAMPLE DATA";
+      }
     } else {
       demoBox?.classList.add("hidden");
-      if (badge) badge.innerHTML = `<span class="badge badge-success">Live Production Environment &bull; Admin &amp; Authorized Users</span>`;
+      if (badge) badge.innerHTML = `<span class="badge badge-success">Live Production Environment &bull; Authorized Users Only</span>`;
+      if (topBadge) {
+        topBadge.className = "badge badge-success";
+        topBadge.textContent = "LIVE PRODUCTION";
+      }
     }
   } catch {
     // Fallback quietly
@@ -111,7 +120,7 @@ function bindLoginEvents() {
       state.role = res.user.role;
       state.actor = res.user.full_name;
       state.permissions = res.permissions || [];
-      localStorage.setItem("ct_token", res.token);
+      sessionStorage.setItem("ct_token", res.token);
       await enterAuthenticatedApp();
       showToast(`Welcome, ${state.actor} (${state.role})`, "success");
     } catch (err) {
@@ -152,7 +161,7 @@ function bindShellEvents() {
   document.getElementById("logout-btn").addEventListener("click", async () => {
     await apiFetch("/api/auth/logout", { method: "POST" }).catch(() => {});
     state.token = "";
-    localStorage.removeItem("ct_token");
+    sessionStorage.removeItem("ct_token");
     showLoginScreen();
     showToast("Signed out", "info");
   });
@@ -202,10 +211,7 @@ function bindShellEvents() {
   // Exports
   document.getElementById("export-xlsx-btn").addEventListener("click", () => downloadExport("/api/export/xlsx"));
   document.getElementById("export-csv-btn").addEventListener("click", () => downloadExport("/api/export/csv"));
-  document.getElementById("export-pdf-btn").addEventListener("click", () => {
-    const q = buildQuery(state.filters);
-    window.open(`/api/export/pdf-report${q}`, "_blank");
-  });
+  document.getElementById("export-pdf-btn").addEventListener("click", () => openPdfReport());
 
   // AI Copilot Drawer
   const drawer = document.getElementById("ai-drawer");
@@ -1941,6 +1947,20 @@ async function sendAiQuery(question) {
   } catch (err) {
     showToast(err.message, "error");
   }
+}
+
+async function openPdfReport() {
+  const q = buildQuery(state.filters);
+  const hdrs = { "X-Role": state.role, "X-Actor": state.actor };
+  if (state.token) hdrs["Authorization"] = `Bearer ${state.token}`;
+  const res = await fetch(`/api/export/pdf-report${q}`, { headers: hdrs });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    return showToast(err.error || "PDF report failed", "error");
+  }
+  const html = await res.text();
+  const blob = new Blob([html], { type: "text/html;charset=utf-8" });
+  window.open(URL.createObjectURL(blob), "_blank");
 }
 
 async function downloadExport(endpoint) {

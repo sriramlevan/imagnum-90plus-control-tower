@@ -12,6 +12,7 @@ export const state = {
   options: null,
   currentView: "dashboard",
   pqTab: "90+",
+  queueBucketTab: { no_touch: "ALL", high_dollar: "ALL" },
 };
 
 export function buildQuery(paramsObj = {}) {
@@ -47,7 +48,10 @@ export async function apiFetch(path, opts = {}) {
     data = { raw: text };
   }
   if (!res.ok) {
-    throw new Error(data.error || `Request failed (${res.status})`);
+    const err = new Error(data.error || `Request failed (${res.status})`);
+    err.status = res.status;
+    err.data = data;
+    throw err;
   }
   return data;
 }

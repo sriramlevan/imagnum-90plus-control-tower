@@ -828,23 +828,31 @@ async function renderPriorityWorkQueue(root) {
   });
 }
 
-/* ==================== 3, 4, 5. CLAIMS WORKQUEUES (HIGH DOLLAR / NO TOUCH / NEARING TFL) ==================== */
+/* ==================== 3, 4, 5. CLAIMS WORKQUEUES (HIGH DOLLAR / NO TOUCH / TFL) ==================== */
 async function renderClaimsQueue(root, queueType, heading) {
   const sort = queueType === "high_dollar" ? "claim_balance" : queueType === "tfl_all" ? "tfl" : "aging_days";
+  const isBucketedQueue = queueType === "no_touch" || queueType === "high_dollar";
+  const bucketTab = isBucketedQueue ? state.queueBucketTab?.[queueType] || "ALL" : "";
   const activeQueue = queueType === "tfl_all" && state.tflSubFilter ? state.tflSubFilter : queueType;
-  const q = buildQuery({ ...state.filters, queue: activeQueue, sort, page_size: 60 });
+  const claimParams = { ...state.filters, queue: activeQueue, sort, page_size: 60 };
+  if (isBucketedQueue && bucketTab && bucketTab !== "ALL") {
+    claimParams.aging_bucket = bucketTab;
+  }
+  const q = buildQuery(claimParams);
   const reqs = [apiFetch(`/api/claims${q}`)];
   if (queueType === "tfl_all") {
     reqs.push(apiFetch(`/api/claims/tfl-summary${buildQuery(state.filters)}`));
+  } else if (isBucketedQueue) {
+    reqs.push(apiFetch(`/api/claims/bucket-counts${buildQuery({ ...state.filters, queue: queueType })}`));
   }
-  const [data, tflSumRes] = await Promise.all(reqs);
+  const [data, secondaryRes] = await Promise.all(reqs);
   const claims = data.claims || [];
   const totalBal = claims.reduce((acc, c) => acc + Number(c.claim_balance || 0), 0);
   const canEdit = hasPerm("edit_claims");
 
-  const tflCards = queueType === "tfl_all" && tflSumRes?.tfl_summary
+  const tflCards = queueType === "tfl_all" && secondaryRes?.tfl_summary
     ? (() => {
-        const ts = tflSumRes.tfl_summary;
+        const ts = secondaryRes.tfl_summary;
         const cards = [
           { q: "tfl_exceeded_no_followup", label: "TFL Exceeded (No followup happen)", cls: "status-danger", info: ts["TFL Exceeded (No followup happen)"] || { count: 0, balance: 0 } },
           { q: "tfl_exceeded_followup", label: "TFL Exceeded (Already followup happen)", cls: "status-warn", info: ts["TFL Exceeded (Already followup happen)"] || { count: 0, balance: 0 } },
@@ -869,6 +877,35 @@ async function renderClaimsQueue(root, queueType, heading) {
       })()
     : "";
 
+  const bucketBar =
+    isBucketedQueue && secondaryRes?.buckets
+      ? (() => {
+          const bmap = secondaryRes.buckets;
+          const allCnt = Object.values(bmap).reduce((s, x) => s + Number(x.count || 0), 0);
+          const allBal = Object.values(bmap).reduce((s, x) => s + Number(x.balance || 0), 0);
+          const qTabs = [
+            { key: "ALL", label: "All Buckets", badgeClass: "badge-ai", info: { count: allCnt, balance: allBal } },
+            { key: "90+", label: "90+ Claims", badgeClass: "badge-danger", info: bmap["90+"] || { count: 0, balance: 0 } },
+            { key: "61-90", label: "61-90 Claims", badgeClass: "badge-warn", info: bmap["61-90"] || { count: 0, balance: 0 } },
+            { key: "31-60", label: "31-60 Claims", badgeClass: "badge-info", info: bmap["31-60"] || { count: 0, balance: 0 } },
+            { key: "0-30", label: "0-30 Aging Claims", badgeClass: "badge-success", info: bmap["0-30"] || { count: 0, balance: 0 } },
+          ];
+          return `
+            <div class="tab-bar" style="margin-bottom:10px">
+              ${qTabs
+                .map(
+                  (t) => `
+                <button class="tab-btn ${bucketTab === t.key ? "active" : ""}" data-qbtab="${t.key}">
+                  <span>${t.label}</span>
+                  <span class="badge ${t.badgeClass} num">${t.info.count} &bull; ${fmtCompactCurrency(t.info.balance)}</span>
+                </button>`
+                )
+                .join("")}
+            </div>
+          `;
+        })()
+      : "";
+
   const bulkBar =
     queueType === "no_touch" && canEdit
       ? `
@@ -887,15 +924,20 @@ async function renderClaimsQueue(root, queueType, heading) {
     </div>`
       : "";
 
+  const subNote = isBucketedQueue
+    ? `Calculated for &ldquo;Yet to address&rdquo; status code only &bull; Showing ${claims.length} of ${data.total} claims (${fmtCurrency(totalBal)} displayed)`
+    : `Showing ${claims.length} of ${data.total} claims (${fmtCurrency(totalBal)} displayed) — ordered by AI priority &amp; risk`;
+
   root.innerHTML = `
     <div class="card">
       <div class="card-header">
         <div>
           <h3 class="card-title">${escapeHtml(heading)}</h3>
-          <div class="card-subtitle">Showing ${claims.length} of ${data.total} claims (${fmtCurrency(totalBal)} displayed) — ordered by AI priority &amp; risk</div>
+          <div class="card-subtitle">${subNote}</div>
         </div>
       </div>
       ${tflCards}
+      ${bucketBar}
       ${bulkBar}
       <div class="table-wrap" style="margin-top:10px">
         <table>
@@ -903,13 +945,15 @@ async function renderClaimsQueue(root, queueType, heading) {
             <tr>
               ${queueType === "no_touch" ? '<th><input type="checkbox" id="chk-all-nt"/></th>' : ""}
               <th>AI Score</th><th>Visit/Claim #</th><th>MRN / Chart #</th><th>Client</th><th>Payer</th><th>Age / Bucket</th>
-              <th>Balance</th><th>TFL Window</th><th>Worked By</th><th>Inv Status</th><th>Action Code</th><th>AI Recommendation</th><th>Tools</th>
+              <th>Balance</th><th>TFL Window</th><th>Worked By</th><th>Inv Status</th><th>Status Code</th><th>Action Code</th><th>AI Recommendation</th><th>Tools</th>
             </tr>
           </thead>
           <tbody>
-            ${claims
-              .map(
-                (c) => `
+            ${
+              claims.length
+                ? claims
+                    .map(
+                      (c) => `
               <tr>
                 ${queueType === "no_touch" ? `<td><input type="checkbox" class="nt-chk" value="${escapeHtml(c.claim_id)}"/></td>` : ""}
                 <td><span class="badge ${c.ai_score >= 80 ? "badge-danger" : "badge-ai"} num">${c.ai_score}</span></td>
@@ -942,6 +986,13 @@ async function renderClaimsQueue(root, queueType, heading) {
                   </select>
                 </td>
                 <td>
+                  <select class="inline-select clm-edit" data-cid="${escapeHtml(c.claim_id)}" data-field="status_code" ${!canEdit ? "disabled" : ""}>
+                    ${(state.options?.status_codes || [])
+                      .map((sc) => `<option value="${escapeHtml(sc)}" ${c.status_code === sc ? "selected" : ""}>${escapeHtml(sc)}</option>`)
+                      .join("")}
+                  </select>
+                </td>
+                <td>
                   <select class="inline-select clm-edit" data-cid="${escapeHtml(c.claim_id)}" data-field="action_code" ${!canEdit ? "disabled" : ""}>
                     ${(state.options?.action_codes || [])
                       .map((a) => `<option value="${a}" ${c.action_code === a ? "selected" : ""}>${a}</option>`)
@@ -953,13 +1004,23 @@ async function renderClaimsQueue(root, queueType, heading) {
                   <button class="btn btn-sm btn-outline act-ai-esc" data-claim='${escapeHtml(JSON.stringify({ client_id: c.client_id, client_name: c.client_name, payer: c.payer, claim_id: c.claim_id, balance: c.claim_balance, status_code: c.status_code, tfl_days: c.tfl_days_remaining, nearing_tfl: c.nearing_tfl, exceeding_tfl: c.exceeding_tfl }))}'>Escalate</button>
                 </td>
               </tr>`
-              )
-              .join("")}
+                    )
+                    .join("")
+                : `<tr><td colspan="${queueType === "no_touch" ? 15 : 14}" style="text-align:center;color:#64748b;padding:24px">No claims matching current filters in this queue/bucket.</td></tr>`
+            }
           </tbody>
         </table>
       </div>
     </div>
   `;
+
+  root.querySelectorAll("[data-qbtab]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if (!state.queueBucketTab) state.queueBucketTab = {};
+      state.queueBucketTab[queueType] = btn.dataset.qbtab;
+      renderClaimsQueue(root, queueType, heading);
+    });
+  });
 
   root.querySelectorAll(".tfl-filter-card").forEach((card) => {
     card.addEventListener("click", () => {
@@ -980,7 +1041,7 @@ async function renderClaimsQueue(root, queueType, heading) {
           body: { [sel.dataset.field]: sel.value },
         });
         showToast(`Updated ${sel.dataset.cid}`, "success");
-        if (sel.dataset.field === "inventory_status" || sel.dataset.field === "worked_by") {
+        if (sel.dataset.field === "inventory_status" || sel.dataset.field === "worked_by" || sel.dataset.field === "status_code") {
           renderClaimsQueue(root, queueType, heading);
         }
       } catch (err) {
@@ -1325,6 +1386,7 @@ async function renderAgingUpload(root) {
             .join("")}
         </div>
         <div style="margin-top:12px;font-size:12px;color:#64748b">
+          <strong>Strict 12-Field Validation:</strong> Every row is validated for required headers, matching <code>Client Code</code>, valid <code>DOS</code>, numeric <code>Claim Balance</code>/<code>Aging Days</code>/<code>TFL Limit</code>, matching <code>Aging Bucket</code>, canonical <code>Action Code</code>, and canonical <code>Status Code</code> (e.g. <code>Yet to address</code>). Unrecognized columns or invalid codes reject the upload cleanly.<br/>
           <strong>Auto-Stripped Patient PHI Columns:</strong> Patient Name, DOB, SSN, Member/Subscriber ID, Address, Phone, Email, Guarantor, and Admit/Discharge Dates.
         </div>
       </div>
@@ -1357,11 +1419,13 @@ async function renderAgingUpload(root) {
       <div class="card-header"><h3 class="card-title">Upload Batch History</h3></div>
       <div class="table-wrap">
         <table>
-          <thead><tr><th>Batch Code</th><th>File Name</th><th>Client Scope</th><th>Uploaded By</th><th>Rows</th><th>Inserted / Updated</th><th>Total AR</th><th>90+ AR</th><th>Date</th></tr></thead>
+          <thead><tr><th>Batch Code</th><th>File Name</th><th>Client Scope</th><th>Uploaded By</th><th>Rows</th><th>Inserted / Updated</th><th>Total AR</th><th>90+ AR</th><th>Date</th>${canUpload ? "<th>Actions</th>" : ""}</tr></thead>
           <tbody>
-            ${data.uploads
-              .map(
-                (u) => `
+            ${
+              data.uploads.length
+                ? data.uploads
+                    .map(
+                      (u) => `
               <tr>
                 <td><strong>${escapeHtml(u.batch_code)}</strong></td>
                 <td>${escapeHtml(u.file_name)}</td>
@@ -1372,9 +1436,16 @@ async function renderAgingUpload(root) {
                 <td class="num">${fmtCurrency(u.total_ar_amount)}</td>
                 <td class="num"><strong>${fmtCurrency(u.ar_90_plus_amount)}</strong></td>
                 <td class="num">${escapeHtml(u.uploaded_at)}</td>
+                ${
+                  canUpload
+                    ? `<td class="num"><button class="btn btn-sm btn-danger del-upload-btn" data-bid="${u.id}" data-bcode="${escapeHtml(u.batch_code)}" data-fname="${escapeHtml(u.file_name)}">Delete</button></td>`
+                    : ""
+                }
               </tr>`
-              )
-              .join("")}
+                    )
+                    .join("")
+                : `<tr><td colspan="${canUpload ? 10 : 9}" style="text-align:center;color:#64748b;padding:18px">No aging upload batches yet.</td></tr>`
+            }
           </tbody>
         </table>
       </div>
@@ -1407,6 +1478,30 @@ async function renderAgingUpload(root) {
   document.getElementById("cmp-curr-batch").addEventListener("change", refreshComparison);
   document.getElementById("cmp-prev-batch").addEventListener("change", refreshComparison);
   document.getElementById("upload-new-client-btn")?.addEventListener("click", openNewClientModal);
+
+  root.querySelectorAll(".del-upload-btn").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const bcode = btn.dataset.bcode;
+      const fname = btn.dataset.fname;
+      if (!window.confirm(`Delete mistaken upload "${fname}" (${bcode}) and remove/revert its claims from active inventory?`)) {
+        return;
+      }
+      try {
+        const res = await apiFetch(`/api/aging-uploads/${btn.dataset.bid}`, { method: "DELETE" });
+        if (state.lastUploadSummary?.batch_code === bcode) {
+          state.lastUploadSummary = null;
+        }
+        await loadFilterOptions();
+        showToast(
+          `Deleted ${res.batch_code}: ${res.removed_claims} claims removed, ${res.restored_claims} reverted`,
+          "success"
+        );
+        await renderCurrentView();
+      } catch (err) {
+        showToast(err.message, "error");
+      }
+    });
+  });
 
   document.getElementById("dl-sample-csv")?.addEventListener("click", () => {
     const csv = [
@@ -1595,7 +1690,18 @@ async function handleUploadFile(file) {
     showToast(`Imported ${res.inserted_rows} new, ${res.updated_rows} updated claims${strippedMsg}`, "success");
     await renderCurrentView();
   } catch (err) {
-    box.innerHTML = `<span class="badge badge-danger">${escapeHtml(err.message)}</span>`;
+    const details = err.data?.validation_errors || [];
+    const listHtml = details.length
+      ? `<ul style="margin:6px 0 0 18px;padding:0;max-height:190px;overflow:auto">${details
+          .map((d) => `<li>${escapeHtml(d)}</li>`)
+          .join("")}</ul>`
+      : "";
+    box.innerHTML = `
+      <div style="background:#fef2f2;border:1px solid #fecaca;color:#991b1b;padding:10px 12px;border-radius:8px;font-size:12.5px">
+        <strong>Upload Validation Failed:</strong> ${escapeHtml(err.message)}
+        ${listHtml}
+      </div>
+    `;
     showToast(err.message, "error");
   }
 }

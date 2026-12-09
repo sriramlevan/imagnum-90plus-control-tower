@@ -1618,7 +1618,19 @@ async function renderUsers(root) {
                     ${roles.map((r) => `<option value="${r}" ${u.role === r ? "selected" : ""}>${r}</option>`).join("")}
                   </select>
                 </td>
-                <td>${escapeHtml(u.assigned_clients)}</td>
+                <td>
+                  <select class="inline-select usr-clients" data-uid="${u.id}">
+                    <option value="ALL" ${u.assigned_clients === "ALL" ? "selected" : ""}>ALL — All Clients</option>
+                    ${
+                      u.assigned_clients && u.assigned_clients !== "ALL" && !(state.options?.clients || []).some((c) => c.client_code === u.assigned_clients)
+                        ? `<option value="${escapeHtml(u.assigned_clients)}" selected>${escapeHtml(u.assigned_clients)}</option>`
+                        : ""
+                    }
+                    ${(state.options?.clients || [])
+                      .map((c) => `<option value="${escapeHtml(c.client_code)}" ${u.assigned_clients === c.client_code ? "selected" : ""}>${escapeHtml(c.client_code)} — ${escapeHtml(c.client_name)}</option>`)
+                      .join("")}
+                  </select>
+                </td>
                 <td class="num">${escapeHtml(u.last_login_at || "Never")}</td>
                 <td>
                   <select class="inline-select usr-active" data-uid="${u.id}">
@@ -1641,6 +1653,12 @@ async function renderUsers(root) {
     sel.addEventListener("change", async () => {
       await apiFetch(`/api/users/${sel.dataset.uid}`, { method: "PATCH", body: { role: sel.value } });
       showToast("User role updated", "success");
+    })
+  );
+  root.querySelectorAll(".usr-clients").forEach((sel) =>
+    sel.addEventListener("change", async () => {
+      await apiFetch(`/api/users/${sel.dataset.uid}`, { method: "PATCH", body: { assigned_clients: sel.value } });
+      showToast("Assigned clients updated", "success");
     })
   );
   root.querySelectorAll(".usr-active").forEach((sel) =>
@@ -1769,7 +1787,10 @@ function openEditClientModal(c) {
   });
 }
 
-function openNewUserModal() {
+async function openNewUserModal() {
+  if (!state.options) await loadFilterOptions();
+  const clients = state.options?.clients || [];
+
   openModal(
     "Add New Portal User",
     `<form id="frm-user" class="form-grid">
@@ -1778,10 +1799,73 @@ function openNewUserModal() {
       <div class="form-group full"><label>Email</label><input name="email" type="email" placeholder="jane.doe@imagnumhealth.com" required/></div>
       <div class="form-group"><label>Role</label><select name="role"><option>AR Analyst</option><option>Supervisor</option><option>Operations Manager</option><option>Leadership</option><option>Administrator</option></select></div>
       <div class="form-group"><label>Temporary Password</label><input name="password" type="password" minlength="6" placeholder="Min 6 characters" required/></div>
-      <div class="form-group full"><label>Assigned Clients</label><input name="assigned_clients" value="ALL" placeholder="ALL or CLT-001,CLT-002"/></div>
+      <div class="form-group full">
+        <label>Assigned Clients</label>
+        <input type="hidden" name="assigned_clients" id="usr-assigned-val" value="ALL"/>
+        <div class="multi-dd" id="usr-client-dd">
+          <button type="button" class="multi-dd-trigger" id="usr-client-trigger">
+            <span id="usr-client-label">ALL — All Clients</span>
+            <span>&#9662;</span>
+          </button>
+          <div class="multi-dd-menu hidden" id="usr-client-menu">
+            <input type="text" class="multi-dd-search" id="usr-client-search" placeholder="Search clients..." />
+            <label class="multi-dd-item">
+              <input type="checkbox" value="ALL" class="usr-clt-chk" checked />
+              <strong>ALL — All Clients</strong>
+            </label>
+            <div id="usr-client-list">
+              ${clients
+                .map(
+                  (c) => `
+                <label class="multi-dd-item" data-search="${escapeHtml((c.client_code + " " + c.client_name).toLowerCase())}">
+                  <input type="checkbox" value="${escapeHtml(c.client_code)}" class="usr-clt-chk" />
+                  <span>${escapeHtml(c.client_code)} — ${escapeHtml(c.client_name)}</span>
+                </label>`
+                )
+                .join("")}
+            </div>
+          </div>
+        </div>
+      </div>
       <div class="form-group full"><button class="btn btn-primary" type="submit">Create User</button></div>
     </form>`
   );
+
+  const trigger = document.getElementById("usr-client-trigger");
+  const menu = document.getElementById("usr-client-menu");
+  const hiddenVal = document.getElementById("usr-assigned-val");
+  const labelEl = document.getElementById("usr-client-label");
+  const searchEl = document.getElementById("usr-client-search");
+
+  trigger.addEventListener("click", () => menu.classList.toggle("hidden"));
+  searchEl.addEventListener("input", () => {
+    const q = searchEl.value.trim().toLowerCase();
+    document.querySelectorAll("#usr-client-list .multi-dd-item").forEach((el) => {
+      el.classList.toggle("hidden", Boolean(q && !el.dataset.search.includes(q)));
+    });
+  });
+
+  document.querySelectorAll(".usr-clt-chk").forEach((chk) => {
+    chk.addEventListener("change", () => {
+      const allChk = document.querySelector('.usr-clt-chk[value="ALL"]');
+      const others = Array.from(document.querySelectorAll('.usr-clt-chk:not([value="ALL"])'));
+      if (chk.value === "ALL" && chk.checked) {
+        others.forEach((o) => (o.checked = false));
+      } else if (chk.value !== "ALL" && chk.checked) {
+        allChk.checked = false;
+      }
+      const selected = others.filter((o) => o.checked).map((o) => o.value);
+      if (!selected.length) {
+        allChk.checked = true;
+        hiddenVal.value = "ALL";
+        labelEl.textContent = "ALL — All Clients";
+      } else {
+        hiddenVal.value = selected.join(",");
+        labelEl.textContent = selected.length <= 3 ? selected.join(", ") : `${selected.length} clients selected`;
+      }
+    });
+  });
+
   document.getElementById("frm-user").addEventListener("submit", async (e) => {
     e.preventDefault();
     try {

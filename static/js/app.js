@@ -14,6 +14,12 @@ import {
   renderHorizontalBars,
   renderTrendChart,
 } from "./charts.js";
+import {
+  SECTION_HELP,
+  bindInlineHelpEvents,
+  buildHelpModalHtml,
+  renderInlineSectionHelp,
+} from "./help.js";
 
 const VIEW_META = {
   dashboard: ["Executive Dashboard", "Real-time multi-client 90+ AR command & AI path-to-5% intelligence"],
@@ -213,7 +219,8 @@ function bindShellEvents() {
   document.getElementById("export-csv-btn").addEventListener("click", () => downloadExport("/api/export/csv"));
   document.getElementById("export-pdf-btn").addEventListener("click", () => openPdfReport());
 
-  // AI Copilot Drawer
+  // AI Copilot & Section Help
+  document.getElementById("open-help-btn")?.addEventListener("click", () => openSectionHelpModal(state.currentView));
   const drawer = document.getElementById("ai-drawer");
   document.getElementById("open-ai-copilot-btn").addEventListener("click", () => drawer.classList.add("open"));
   document.getElementById("close-ai-drawer").addEventListener("click", () => drawer.classList.remove("open"));
@@ -357,6 +364,10 @@ async function renderCurrentView() {
         await renderAuditTrail(root);
         break;
     }
+    if (SECTION_HELP[state.currentView]) {
+      root.insertAdjacentHTML("beforeend", renderInlineSectionHelp(state.currentView));
+      bindInlineHelpEvents(root, openSectionHelpModal, state.currentView);
+    }
   } catch (err) {
     root.innerHTML = `<div class="card"><h3 style="color:#be123c;margin-top:0">Access / Load Notice</h3><p>${escapeHtml(err.message)}</p></div>`;
   }
@@ -410,7 +421,7 @@ async function renderExecutiveDashboard(root) {
         <div class="kpi-sub">${fmtCompactCurrency(k.no_touch_ar)} at risk</div>
       </div>
       <div class="kpi-card status-warn" data-goto="nearing_tfl">
-        <div class="kpi-top"><span class="kpi-label">Nearing TFL</span><span class="badge badge-warn">&le;30 days</span></div>
+        <div class="kpi-top"><span class="kpi-label">Nearing TFL</span><span class="badge badge-warn">&le;15 days</span></div>
         <div class="kpi-value num">${k.nearing_tfl_count}</div>
         <div class="kpi-sub">${fmtCompactCurrency(k.nearing_tfl_ar)}</div>
       </div>
@@ -1886,13 +1897,24 @@ async function renderAuditTrail(root) {
 }
 
 /* ==================== MODALS & AI COPILOT ==================== */
-function openModal(title, html) {
+function openModal(title, html, wide = false) {
+  document.querySelector(".modal-card")?.classList.toggle("wide", Boolean(wide));
   document.getElementById("modal-title").textContent = title;
   document.getElementById("modal-body").innerHTML = html;
   document.getElementById("modal-backdrop").classList.remove("hidden");
 }
 function closeModal() {
+  document.querySelector(".modal-card")?.classList.remove("wide");
   document.getElementById("modal-backdrop").classList.add("hidden");
+}
+
+function openSectionHelpModal(viewKey) {
+  const active = SECTION_HELP[viewKey] ? viewKey : "dashboard";
+  openModal("Section Help & Card Calculation Guide", buildHelpModalHtml(active), true);
+  const bodyEl = document.getElementById("modal-body");
+  bodyEl.querySelectorAll(".help-sec-tab").forEach((btn) => {
+    btn.addEventListener("click", () => openSectionHelpModal(btn.dataset.hsec));
+  });
 }
 
 function clientOptionsHtml(selectedId = "") {

@@ -7,7 +7,48 @@
   <link rel="stylesheet" href="/css/styles.css" />
 </head>
 <body>
-  <div class="app-shell">
+  <!-- Login Page Overlay -->
+  <section class="login-screen" id="login-screen">
+    <div class="login-card">
+      <div class="login-brand">
+        <div class="brand-mark">
+          <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
+            <path d="M12 2L2 7l10 5 10-5-10-5z"/>
+            <path d="M2 17l10 5 10-5"/>
+            <path d="M2 12l10 5 10-5"/>
+          </svg>
+        </div>
+        <div>
+          <div class="login-title">iMagnum 90+ AR Control Tower</div>
+          <div class="login-sub">Enterprise Healthcare RCM Command Center</div>
+        </div>
+      </div>
+      <form id="login-form" class="login-form">
+        <div class="form-group">
+          <label>Username or Email</label>
+          <input type="text" id="login-username" placeholder="e.g. admin.sriram" required />
+        </div>
+        <div class="form-group">
+          <label>Password</label>
+          <input type="password" id="login-password" placeholder="Enter password" required />
+        </div>
+        <div class="login-error hidden" id="login-error"></div>
+        <button type="submit" class="btn btn-ai" style="width:100%;justify-content:center;padding:10px">Sign In to Control Tower</button>
+      </form>
+      <div class="login-demo-box">
+        <div class="login-demo-title">Quick Demo Role Sign-In (Pilot / UAT)</div>
+        <div class="login-demo-grid">
+          <button type="button" class="chip-btn demo-login-btn" data-user="admin.sriram" data-pass="Admin@123">Administrator</button>
+          <button type="button" class="chip-btn demo-login-btn" data-user="ops.maya" data-pass="Ops@123">Ops Manager</button>
+          <button type="button" class="chip-btn demo-login-btn" data-user="sup.derek" data-pass="Sup@123">Supervisor</button>
+          <button type="button" class="chip-btn demo-login-btn" data-user="ar.priya" data-pass="Analyst@123">AR Analyst</button>
+          <button type="button" class="chip-btn demo-login-btn" data-user="exec.robert" data-pass="Exec@123">Leadership</button>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <div class="app-shell hidden" id="app-shell">
     <!-- Sidebar Navigation -->
     <aside class="sidebar" id="sidebar">
       <div class="brand">
@@ -40,6 +81,9 @@
         </button>
 
         <div class="nav-label">Priority Workqueues</div>
+        <button class="nav-item" data-view="priority_queue">
+          <span class="nav-icon">&#9776;</span> Priority Work Queue
+        </button>
         <button class="nav-item" data-view="high_dollar">
           <span class="nav-icon">&#36;</span> High Dollar Inventory
           <span class="nav-badge warn" id="nav-hd-count">-</span>
@@ -77,6 +121,9 @@
         <button class="nav-item" data-view="clients">
           <span class="nav-icon">&#9783;</span> Client Master
         </button>
+        <button class="nav-item" data-view="users" id="nav-users-btn">
+          <span class="nav-icon">&#128100;</span> User Management
+        </button>
         <button class="nav-item" data-view="audit" id="nav-audit-btn">
           <span class="nav-icon">&#128220;</span> Audit Trail
         </button>
@@ -84,15 +131,10 @@
 
       <div class="sidebar-footer">
         <div class="rbac-card">
-          <div class="rbac-label">Active RBAC Role</div>
-          <select id="role-switcher" class="role-select">
-            <option value="Administrator">Administrator</option>
-            <option value="Operations Manager">Operations Manager</option>
-            <option value="Supervisor">Supervisor</option>
-            <option value="AR Analyst">AR Analyst</option>
-            <option value="Leadership">Leadership</option>
-          </select>
-          <div class="rbac-actor" id="actor-display">Actor: Sriram Levan</div>
+          <div class="rbac-label">Signed-In Session</div>
+          <div style="font-weight:700;font-size:13px;color:#fff" id="actor-display">Sriram Levan</div>
+          <div style="font-size:11px;color:#93c5fd;margin-top:2px" id="role-display">Administrator</div>
+          <button type="button" class="btn btn-sm btn-outline" id="logout-btn" style="width:100%;justify-content:center;margin-top:8px;background:#0f172a;color:#e2e8f0;border-color:#334155">Sign Out</button>
         </div>
       </div>
     </aside>

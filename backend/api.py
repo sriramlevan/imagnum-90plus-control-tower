@@ -31,12 +31,16 @@ from backend.exporter import (
     build_printable_report_html,
     build_xlsx_bytes,
 )
-from backend.importer import import_aging_file
+from backend.importer import compare_upload_batches, import_aging_file
 from backend.rbac import (
     DEFAULT_ROLE_ACTORS,
+    create_session_token,
     get_permissions,
     has_permission,
+    hash_password,
     normalize_role,
+    verify_password,
+    verify_session_token,
 )
 
 FILTER_KEYS = (
@@ -254,8 +258,19 @@ def handle_api_request(
     path = parsed.path.rstrip("/")
     query = parse_qs(parsed.query)
 
-    role = normalize_role(headers.get("X-Role") or headers.get("x-role"))
-    actor = (headers.get("X-Actor") or headers.get("x-actor") or DEFAULT_ROLE_ACTORS.get(role, "Sriram Levan")).strip()
+    auth_hdr = headers.get("Authorization") or headers.get("authorization") or ""
+    auth_user: Optional[Dict[str, Any]] = None
+    if auth_hdr.startswith("Bearer "):
+        token = auth_hdr[7:].strip()
+        auth_user = verify_session_token(token)
+        if not auth_user:
+            st, ct, bd = _json_resp(401, {"error": "Invalid or expired session token. Please log in again."})
+            return st, ct, bd, {}
+        role = normalize_role(auth_user["role"])
+        actor = auth_user["full_name"]
+    else:
+        role = normalize_role(headers.get("X-Role") or headers.get("x-role"))
+        actor = (headers.get("X-Actor") or headers.get("x-actor") or DEFAULT_ROLE_ACTORS.get(role, "Sriram Levan")).strip()
 
     extra_headers: Dict[str, str] = {}
 
@@ -285,6 +300,128 @@ def handle_api_request(
                     "target_90_pct": 5.0,
                 },
             )
+            return st, ct, bd, extra_headers
+
+        if method == "POST" and path == "/api/auth/login":
+            data = parse_json_body()
+            ident = (data.get("username") or data.get("email") or "").strip().lower()
+            password = data.get("password") or ""
+            if not ident or not password:
+                st, ct, bd = _json_resp(400, {"error": "Username/email and password are required."})
+                return st, ct, bd, extra_headers
+            row = conn.execute(
+                "SELECT * FROM users WHERE LOWER(username) = ? OR LOWER(email) = ?",
+                (ident, ident),
+            ).fetchone()
+            if not row or not verify_password(password, row["password_hash"]):
+                st, ct, bd = _json_resp(401, {"error": "Invalid username or password."})
+                return st, ct, bd, extra_headers
+            if not row["is_active"]:
+                st, ct, bd = _json_resp(403, {"error": "User account is deactivated. Contact Administrator."})
+                return st, ct, bd, extra_headers
+            user_dict = {
+                "id": row["id"],
+                "username": row["username"],
+                "full_name": row["full_name"],
+                "email": row["email"],
+                "role": normalize_role(row["role"]),
+                "assigned_clients": row["assigned_clients"],
+            }
+            conn.execute("UPDATE users SET last_login_at = datetime('now') WHERE id = ?", (row["id"],))
+            log_audit(conn, user_dict["full_name"], user_dict["role"], "Auth", "USER_LOGIN", user_dict["username"], "Signed into Control Tower")
+            token = create_session_token(user_dict)
+            st, ct, bd = _json_resp(
+                200,
+                {
+                    "token": token,
+                    "user": user_dict,
+                    "permissions": get_permissions(user_dict["role"]),
+                },
+            )
+            return st, ct, bd, extra_headers
+
+        if method == "POST" and path == "/api/auth/logout":
+            log_audit(conn, actor, role, "Auth", "USER_LOGOUT", actor, "Signed out")
+            st, ct, bd = _json_resp(200, {"status": "logged_out"})
+            return st, ct, bd, extra_headers
+
+        if method == "GET" and path == "/api/users":
+            denied = require_perm("manage_users")
+            if denied:
+                return denied
+            rows = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT id, username, full_name, email, role, assigned_clients, is_active, last_login_at, created_at FROM users ORDER BY id"
+                ).fetchall()
+            ]
+            st, ct, bd = _json_resp(200, {"users": rows})
+            return st, ct, bd, extra_headers
+
+        if method == "POST" and path == "/api/users":
+            denied = require_perm("manage_users")
+            if denied:
+                return denied
+            data = parse_json_body()
+            username = (data.get("username") or "").strip().lower()
+            full_name = (data.get("full_name") or "").strip()
+            email = (data.get("email") or "").strip().lower()
+            u_role = (data.get("role") or "AR Analyst").strip()
+            password = data.get("password") or ""
+            if not username or not full_name or not email or not password:
+                st, ct, bd = _json_resp(400, {"error": "username, full_name, email, and password are required."})
+                return st, ct, bd, extra_headers
+            if u_role not in ROLES:
+                st, ct, bd = _json_resp(400, {"error": f"Invalid role. Must be one of: {', '.join(ROLES)}"})
+                return st, ct, bd, extra_headers
+            if len(password) < 6:
+                st, ct, bd = _json_resp(400, {"error": "Password must be at least 6 characters."})
+                return st, ct, bd, extra_headers
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO users (username, full_name, email, role, password_hash, assigned_clients, is_active)
+                    VALUES (?, ?, ?, ?, ?, ?, 1)
+                    """,
+                    (username, full_name, email, u_role, hash_password(password), data.get("assigned_clients") or "ALL"),
+                )
+            except sqlite3.IntegrityError:
+                st, ct, bd = _json_resp(409, {"error": "Username or email already exists."})
+                return st, ct, bd, extra_headers
+            new_id = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+            log_audit(conn, actor, role, "User Management", "USER_CREATED", username, f"Role={u_role}; Email={email}")
+            st, ct, bd = _json_resp(201, {"id": new_id, "username": username, "full_name": full_name, "email": email, "role": u_role})
+            return st, ct, bd, extra_headers
+
+        if method == "PATCH" and path.startswith("/api/users/"):
+            denied = require_perm("manage_users")
+            if denied:
+                return denied
+            uid = int(path.split("/api/users/", 1)[1])
+            data = parse_json_body()
+            existing = conn.execute("SELECT * FROM users WHERE id = ?", (uid,)).fetchone()
+            if not existing:
+                st, ct, bd = _json_resp(404, {"error": "User not found."})
+                return st, ct, bd, extra_headers
+            new_role = data.get("role", existing["role"])
+            if new_role not in ROLES:
+                st, ct, bd = _json_resp(400, {"error": "Invalid role."})
+                return st, ct, bd, extra_headers
+            is_active = int(data["is_active"]) if "is_active" in data else existing["is_active"]
+            assigned = data.get("assigned_clients", existing["assigned_clients"])
+            if data.get("password"):
+                pw_hash = hash_password(data["password"])
+                conn.execute(
+                    "UPDATE users SET role=?, is_active=?, assigned_clients=?, password_hash=? WHERE id=?",
+                    (new_role, is_active, assigned, pw_hash, uid),
+                )
+            else:
+                conn.execute(
+                    "UPDATE users SET role=?, is_active=?, assigned_clients=? WHERE id=?",
+                    (new_role, is_active, assigned, uid),
+                )
+            log_audit(conn, actor, role, "User Management", "USER_UPDATED", existing["username"], f"Role={new_role}; Active={is_active}")
+            st, ct, bd = _json_resp(200, {"id": uid, "status": "updated"})
             return st, ct, bd, extra_headers
 
         if method == "GET" and path == "/api/session":
@@ -518,7 +655,68 @@ def handle_api_request(
             st, ct, bd = _json_resp(201, {"id": new_id, "client_code": code, "client_name": name})
             return st, ct, bd, extra_headers
 
-        # 6. Claims Inventory & Queues (High Dollar, No Touch, Nearing TFL, All Claims)
+        if method == "PATCH" and path.startswith("/api/clients/"):
+            denied = require_perm("manage_clients")
+            if denied:
+                return denied
+            cid = int(path.split("/api/clients/", 1)[1])
+            data = parse_json_body()
+            existing = conn.execute("SELECT * FROM clients WHERE id = ?", (cid,)).fetchone()
+            if not existing:
+                st, ct, bd = _json_resp(404, {"error": "Client not found."})
+                return st, ct, bd, extra_headers
+            conn.execute(
+                """
+                UPDATE clients SET
+                    client_name=?, specialty=?, region=?, ops_manager=?, supervisor=?,
+                    target_90_pct=?, high_dollar_threshold=?, status=?
+                WHERE id=?
+                """,
+                (
+                    data.get("client_name", existing["client_name"]),
+                    data.get("specialty", existing["specialty"]),
+                    data.get("region", existing["region"]),
+                    data.get("ops_manager", existing["ops_manager"]),
+                    data.get("supervisor", existing["supervisor"]),
+                    float(data.get("target_90_pct", existing["target_90_pct"])),
+                    float(data.get("high_dollar_threshold", existing["high_dollar_threshold"])),
+                    data.get("status", existing["status"]),
+                    cid,
+                ),
+            )
+            log_audit(conn, actor, role, "Client Master", "CLIENT_UPDATED", existing["client_code"], f"Updated {data.get('client_name', existing['client_name'])}")
+            st, ct, bd = _json_resp(200, {"id": cid, "status": "updated"})
+            return st, ct, bd, extra_headers
+
+        # 6. Claims Inventory & Priority Workqueue Bucket Counts
+        if method == "GET" and path == "/api/claims/bucket-counts":
+            filters = extract_filters(query)
+            filters.pop("aging_bucket", None)
+            filters.pop("queue", None)
+            where_sql, params = build_claim_where(filters)
+            rows = conn.execute(
+                f"""
+                SELECT
+                    CASE
+                        WHEN c.aging_days > 90 THEN '90+'
+                        ELSE c.aging_bucket
+                    END AS tab_bucket,
+                    COUNT(*) AS cnt,
+                    COALESCE(SUM(c.claim_balance), 0) AS bal
+                FROM claims c
+                JOIN clients cl ON c.client_id = cl.id
+                WHERE {where_sql}
+                GROUP BY tab_bucket
+                """,
+                params,
+            ).fetchall()
+            counts = {k: {"count": 0, "balance": 0.0} for k in ("90+", "61-90", "31-60", "0-30")}
+            for r in rows:
+                tb = r["tab_bucket"]
+                if tb in counts:
+                    counts[tb] = {"count": r["cnt"], "balance": round(float(r["bal"]), 2)}
+            st, ct, bd = _json_resp(200, {"buckets": counts})
+            return st, ct, bd, extra_headers
         if method == "GET" and path == "/api/claims":
             filters = extract_filters(query)
             where_sql, params = build_claim_where(filters)
@@ -636,7 +834,27 @@ def handle_api_request(
             st, ct, bd = _json_resp(200, {"updated_count": len(claim_ids), "worked_by": worked_by})
             return st, ct, bd, extra_headers
 
-        # 7. Aging Upload
+        # 7. Aging Upload & Weekly Comparison
+        if method == "GET" and path == "/api/aging-uploads/compare":
+            cid_str = (query.get("client_id", [""])[0]).strip()
+            if not cid_str:
+                # Default to first client with >= 2 snapshot batches
+                row = conn.execute(
+                    """
+                    SELECT client_id FROM upload_claim_snapshots
+                    GROUP BY client_id HAVING COUNT(DISTINCT upload_batch_id) >= 2
+                    ORDER BY client_id LIMIT 1
+                    """
+                ).fetchone()
+                cid = int(row[0]) if row else 1
+            else:
+                cid = int(cid_str)
+            curr_id = int(query["current_batch_id"][0]) if query.get("current_batch_id", [""])[0] else None
+            prev_id = int(query["previous_batch_id"][0]) if query.get("previous_batch_id", [""])[0] else None
+            comp = compare_upload_batches(conn, cid, current_batch_id=curr_id, previous_batch_id=prev_id)
+            st, ct, bd = _json_resp(200, comp)
+            return st, ct, bd, extra_headers
+
         if method == "GET" and path == "/api/aging-uploads":
             rows = [
                 dict(r)

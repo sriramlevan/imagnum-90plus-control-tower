@@ -132,8 +132,10 @@ def init_schema(conn: sqlite3.Connection) -> None:
             full_name TEXT NOT NULL,
             email TEXT NOT NULL UNIQUE,
             role TEXT NOT NULL,
+            password_hash TEXT NOT NULL DEFAULT '',
             assigned_clients TEXT NOT NULL DEFAULT 'ALL',
             is_active INTEGER NOT NULL DEFAULT 1,
+            last_login_at TEXT DEFAULT '',
             created_at TEXT NOT NULL DEFAULT (datetime('now'))
         );
 
@@ -185,6 +187,20 @@ def init_schema(conn: sqlite3.Connection) -> None:
         CREATE INDEX IF NOT EXISTS idx_claims_payer ON claims(payer);
         CREATE INDEX IF NOT EXISTS idx_claims_status ON claims(inventory_status);
         CREATE INDEX IF NOT EXISTS idx_claims_tfl ON claims(nearing_tfl, exceeding_tfl);
+
+        CREATE TABLE IF NOT EXISTS upload_claim_snapshots (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            upload_batch_id INTEGER NOT NULL REFERENCES aging_uploads(id),
+            client_id INTEGER NOT NULL REFERENCES clients(id),
+            claim_id TEXT NOT NULL,
+            payer TEXT NOT NULL,
+            aging_days INTEGER NOT NULL,
+            aging_bucket TEXT NOT NULL,
+            claim_balance REAL NOT NULL,
+            inventory_status TEXT NOT NULL DEFAULT 'No Touch',
+            UNIQUE(upload_batch_id, claim_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_snap_batch_client ON upload_claim_snapshots(upload_batch_id, client_id);
 
         CREATE TABLE IF NOT EXISTS findings (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -296,6 +312,14 @@ def init_schema(conn: sqlite3.Connection) -> None:
     )
 
 
+    # Safe migrations for pre-existing databases
+    u_cols = {r[1] for r in conn.execute("PRAGMA table_info(users)").fetchall()}
+    if "password_hash" not in u_cols:
+        conn.execute("ALTER TABLE users ADD COLUMN password_hash TEXT NOT NULL DEFAULT ''")
+    if "last_login_at" not in u_cols:
+        conn.execute("ALTER TABLE users ADD COLUMN last_login_at TEXT DEFAULT ''")
+
+
 def log_audit(
     conn: sqlite3.Connection,
     actor_name: str,
@@ -322,16 +346,18 @@ def seed_database(conn: sqlite3.Connection) -> None:
     rng = random.Random(9050)
     today = date(2026, 12, 8)
 
-    # 1. Seed Users (all 5 BRD roles)
+    # 1. Seed Users (all 5 BRD roles with hashed passwords)
+    from backend.rbac import hash_password
+
     users = [
-        ("admin.sriram", "Sriram Levan", "sriram.levan@imagnumhealth.com", "Administrator", "ALL"),
-        ("ops.maya", "Maya Patel", "maya.patel@imagnumhealth.com", "Operations Manager", "ALL"),
-        ("sup.derek", "Derek Vance", "derek.vance@imagnumhealth.com", "Supervisor", "ALL"),
-        ("ar.priya", "Priya Nair", "priya.nair@imagnumhealth.com", "AR Analyst", "ALL"),
-        ("exec.robert", "Robert Sterling", "robert.sterling@imagnumhealth.com", "Leadership", "ALL"),
+        ("admin.sriram", "Sriram Levan", "sriram.levan@imagnumhealth.com", "Administrator", hash_password("Admin@123"), "ALL"),
+        ("ops.maya", "Maya Patel", "maya.patel@imagnumhealth.com", "Operations Manager", hash_password("Ops@123"), "ALL"),
+        ("sup.derek", "Derek Vance", "derek.vance@imagnumhealth.com", "Supervisor", hash_password("Sup@123"), "ALL"),
+        ("ar.priya", "Priya Nair", "priya.nair@imagnumhealth.com", "AR Analyst", hash_password("Analyst@123"), "ALL"),
+        ("exec.robert", "Robert Sterling", "robert.sterling@imagnumhealth.com", "Leadership", hash_password("Exec@123"), "ALL"),
     ]
     conn.executemany(
-        "INSERT INTO users (username, full_name, email, role, assigned_clients) VALUES (?, ?, ?, ?, ?)",
+        "INSERT INTO users (username, full_name, email, role, password_hash, assigned_clients) VALUES (?, ?, ?, ?, ?, ?)",
         users,
     )
 
@@ -414,10 +440,11 @@ def seed_database(conn: sqlite3.Connection) -> None:
 
     client_ids = [r[0] for r in conn.execute("SELECT id FROM clients ORDER BY id").fetchall()]
 
-    # Seed initial aging upload batches
+    # Seed initial aging upload batches (including Week-1 baseline for CLT-001 weekly comparison)
     batches = [
+        ("BATCH-20261128-00", "Apex_Ortho_Week1_Prior_Aging.csv", client_ids[0], "Priya Nair", 38, 38, 0, 0, 215400.0, 46200.0, "Completed", "Week 1 prior baseline snapshot"),
         ("BATCH-20261201-01", "December_Enterprise_Master_Aging.xlsx", None, "Maya Patel", 860, 860, 0, 0, 0.0, 0.0, "Completed", "Initial monthly enterprise snapshot"),
-        ("BATCH-20261205-02", "Apex_Ortho_Weekly_Aging.csv", client_ids[0], "Priya Nair", 42, 42, 0, 0, 0.0, 0.0, "Completed", "Weekly high-dollar ortho refresh"),
+        ("BATCH-20261205-02", "Apex_Ortho_Week2_Recent_Aging.csv", client_ids[0], "Priya Nair", 33, 33, 0, 0, 0.0, 0.0, "Completed", "Week 2 recent refresh"),
         ("BATCH-20261207-03", "Summit_Oncology_TFL_Audit.csv", client_ids[2], "Derek Vance", 36, 36, 0, 0, 0.0, 0.0, "Completed", "Pre-TFL targeted upload"),
     ]
     conn.executemany(
@@ -553,7 +580,7 @@ def seed_database(conn: sqlite3.Connection) -> None:
                 status_code = rng.choice(["CLEAN-IN-PROCESS", "PEND-REVIEW", "PR-1 Deductible", "CO-16 Missing Info"])
                 action_code = rng.choice(["PAYER_CALL", "EOB_VERIFY", "REBILL", "CLIENT_INFO"])
 
-            batch_id = batch_ids[1] if idx == 0 else (batch_ids[2] if idx == 2 else batch_ids[0])
+            batch_id = batch_ids[2] if idx == 0 else (batch_ids[3] if idx == 2 else batch_ids[1])
             claims_to_insert.append(
                 (
                     claim_id, cid, payer, provider, location, dos, billed, balance,
@@ -577,12 +604,64 @@ def seed_database(conn: sqlite3.Connection) -> None:
         claims_to_insert,
     )
 
-    # Update batch 1 summary
+    # Update batch 1 summary & CLT-001 Week 2 batch summary + snapshots
     total_ent_ar = sum(v[0] for v in client_totals.values())
     total_ent_90 = sum(v[1] for v in client_totals.values())
     conn.execute(
         "UPDATE aging_uploads SET total_rows=?, inserted_rows=?, total_ar_amount=?, ar_90_plus_amount=? WHERE id=?",
-        (len(claims_to_insert), len(claims_to_insert), round(total_ent_ar, 2), round(total_ent_90, 2), batch_ids[0]),
+        (len(claims_to_insert), len(claims_to_insert), round(total_ent_ar, 2), round(total_ent_90, 2), batch_ids[1]),
+    )
+
+    clt0_claims = conn.execute(
+        "SELECT claim_id, client_id, payer, aging_days, aging_bucket, claim_balance, inventory_status FROM claims WHERE client_id=?",
+        (client_ids[0],),
+    ).fetchall()
+    clt0_tot = sum(float(r["claim_balance"]) for r in clt0_claims)
+    clt0_90 = sum(float(r["claim_balance"]) for r in clt0_claims if r["aging_days"] > 90)
+    conn.execute(
+        "UPDATE aging_uploads SET total_rows=?, inserted_rows=?, total_ar_amount=?, ar_90_plus_amount=? WHERE id=?",
+        (len(clt0_claims), len(clt0_claims), round(clt0_tot, 2), round(clt0_90, 2), batch_ids[2]),
+    )
+
+    # Week 2 snapshots (current CLT-001 claims)
+    conn.executemany(
+        """
+        INSERT INTO upload_claim_snapshots (
+            upload_batch_id, client_id, claim_id, payer, aging_days, aging_bucket, claim_balance, inventory_status
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        [(batch_ids[2], r["client_id"], r["claim_id"], r["payer"], r["aging_days"], r["aging_bucket"], r["claim_balance"], r["inventory_status"]) for r in clt0_claims],
+    )
+    # Week 1 snapshots = Week 2 claims (with -7 aging days) + 5 claims closed this week (3 in 90+ bucket, 2 in <90 bucket)
+    week1_snaps = [
+        (
+            batch_ids[0], r["client_id"], r["claim_id"], r["payer"],
+            max(1, r["aging_days"] - 7), bucket_from_days(max(1, r["aging_days"] - 7)),
+            r["claim_balance"], r["inventory_status"],
+        )
+        for r in clt0_claims
+    ]
+    closed_demo = [
+        (batch_ids[0], client_ids[0], "CLM-W1-CLS-901", "UnitedHealthcare", 142, "121-180", 14800.0, "In Progress"),
+        (batch_ids[0], client_ids[0], "CLM-W1-CLS-902", "Aetna", 118, "91-120", 9650.0, "Escalated"),
+        (batch_ids[0], client_ids[0], "CLM-W1-CLS-903", "Cigna", 195, "180+", 11200.0, "Appeal Filed"),
+        (batch_ids[0], client_ids[0], "CLM-W1-CLS-041", "BlueCross BlueShield", 54, "31-60", 3420.0, "In Progress"),
+        (batch_ids[0], client_ids[0], "CLM-W1-CLS-042", "Medicare Part B", 28, "0-30", 1890.0, "Pending Payer"),
+    ]
+    week1_snaps.extend(closed_demo)
+    w1_tot = sum(x[6] for x in week1_snaps)
+    w1_90 = sum(x[6] for x in week1_snaps if x[4] > 90)
+    conn.execute(
+        "UPDATE aging_uploads SET total_rows=?, inserted_rows=?, total_ar_amount=?, ar_90_plus_amount=? WHERE id=?",
+        (len(week1_snaps), len(week1_snaps), round(w1_tot, 2), round(w1_90, 2), batch_ids[0]),
+    )
+    conn.executemany(
+        """
+        INSERT INTO upload_claim_snapshots (
+            upload_batch_id, client_id, claim_id, payer, aging_days, aging_bucket, claim_balance, inventory_status
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        week1_snaps,
     )
 
     # 4. Seed Findings (18 realistic RCM findings)

@@ -348,6 +348,15 @@ def import_aging_file(
         if aging_days > 90:
             ar_90_plus += claim_balance
 
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO upload_claim_snapshots (
+                upload_batch_id, client_id, claim_id, payer, aging_days, aging_bucket, claim_balance, inventory_status
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (batch_id, cid, claim_id, payer, aging_days, aging_bucket, claim_balance, inv_status),
+        )
+
     conn.execute(
         """
         UPDATE aging_uploads
@@ -368,6 +377,16 @@ def import_aging_file(
     )
 
     phi_stripped = sorted(phi_stripped_set)
+    comparison = None
+    if default_client_id:
+        comparison = compare_upload_batches(conn, default_client_id, current_batch_id=batch_id)
+    else:
+        snap_cids = conn.execute(
+            "SELECT DISTINCT client_id FROM upload_claim_snapshots WHERE upload_batch_id = ?", (batch_id,)
+        ).fetchall()
+        if len(snap_cids) == 1:
+            comparison = compare_upload_batches(conn, snap_cids[0][0], current_batch_id=batch_id)
+
     return {
         "batch_code": batch_code,
         "file_name": file_name,
@@ -378,5 +397,163 @@ def import_aging_file(
         "total_ar_amount": round(total_ar, 2),
         "ar_90_plus_amount": round(ar_90_plus, 2),
         "phi_columns_stripped": phi_stripped,
+        "comparison": comparison,
         "errors": errors[:15],
+    }
+
+
+def compare_upload_batches(
+    conn: sqlite3.Connection,
+    client_id: int,
+    current_batch_id: Optional[int] = None,
+    previous_batch_id: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Compare recent aging upload vs previous upload for a client and count closed claims in 90+ vs <90 buckets."""
+    client_row = conn.execute("SELECT id, client_code, client_name FROM clients WHERE id = ?", (client_id,)).fetchone()
+    if not client_row:
+        return {"available": False, "reason": "Client not found."}
+
+    batches = [
+        dict(r)
+        for r in conn.execute(
+            """
+            SELECT DISTINCT au.*
+            FROM aging_uploads au
+            JOIN upload_claim_snapshots ucs ON ucs.upload_batch_id = au.id
+            WHERE ucs.client_id = ?
+            ORDER BY au.id DESC
+            """,
+            (client_id,),
+        ).fetchall()
+    ]
+
+    if len(batches) < 2 and (not current_batch_id or not previous_batch_id):
+        return {
+            "available": False,
+            "client_id": client_id,
+            "client_name": client_row["client_name"],
+            "batches": batches,
+            "reason": "Need at least 2 aging file uploads with snapshots for this client to compare.",
+        }
+
+    batch_by_id = {b["id"]: b for b in batches}
+    curr_b = batch_by_id.get(current_batch_id) if current_batch_id else batches[0]
+    if not curr_b:
+        curr_b = batches[0]
+
+    if previous_batch_id and previous_batch_id in batch_by_id:
+        prev_b = batch_by_id[previous_batch_id]
+    else:
+        older = [b for b in batches if b["id"] < curr_b["id"]]
+        prev_b = older[0] if older else batches[1]
+
+    prev_rows = {
+        r["claim_id"]: dict(r)
+        for r in conn.execute(
+            "SELECT * FROM upload_claim_snapshots WHERE upload_batch_id = ? AND client_id = ?",
+            (prev_b["id"], client_id),
+        ).fetchall()
+    }
+    curr_rows = {
+        r["claim_id"]: dict(r)
+        for r in conn.execute(
+            "SELECT * FROM upload_claim_snapshots WHERE upload_batch_id = ? AND client_id = ?",
+            (curr_b["id"], client_id),
+        ).fetchall()
+    }
+
+    closed_90_claims: List[Dict[str, Any]] = []
+    closed_under_90_claims: List[Dict[str, Any]] = []
+    carried_over = 0
+    rolled_into_90 = 0
+
+    for clm_id, prev_c in prev_rows.items():
+        curr_c = curr_rows.get(clm_id)
+        was_open = prev_c["inventory_status"] != "Resolved" and float(prev_c["claim_balance"] or 0) > 0
+        is_closed = curr_c is None or (
+            was_open
+            and (curr_c["inventory_status"] == "Resolved" or float(curr_c["claim_balance"] or 0) <= 0)
+        )
+        if is_closed:
+            reason = "Removed from recent aging (Paid/Closed)" if curr_c is None else f"Status={curr_c['inventory_status']}"
+            entry = {
+                "claim_id": clm_id,
+                "payer": prev_c["payer"],
+                "prev_aging_days": prev_c["aging_days"],
+                "prev_bucket": prev_c["aging_bucket"],
+                "prev_balance": round(float(prev_c["claim_balance"]), 2),
+                "close_reason": reason,
+            }
+            if int(prev_c["aging_days"]) > 90:
+                closed_90_claims.append(entry)
+            else:
+                closed_under_90_claims.append(entry)
+        else:
+            carried_over += 1
+            if int(prev_c["aging_days"]) <= 90 and int(curr_c["aging_days"]) > 90:
+                rolled_into_90 += 1
+
+    new_90_cnt = 0
+    new_under_90_cnt = 0
+    for clm_id, curr_c in curr_rows.items():
+        if clm_id not in prev_rows:
+            if int(curr_c["aging_days"]) > 90:
+                new_90_cnt += 1
+            else:
+                new_under_90_cnt += 1
+
+    prev_tot = sum(float(r["claim_balance"]) for r in prev_rows.values())
+    prev_90 = sum(float(r["claim_balance"]) for r in prev_rows.values() if int(r["aging_days"]) > 90)
+    curr_tot = sum(float(r["claim_balance"]) for r in curr_rows.values())
+    curr_90 = sum(float(r["claim_balance"]) for r in curr_rows.values() if int(r["aging_days"]) > 90)
+
+    prev_pct = round((prev_90 / prev_tot * 100.0), 2) if prev_tot > 0 else 0.0
+    curr_pct = round((curr_90 / curr_tot * 100.0), 2) if curr_tot > 0 else 0.0
+
+    closed_90_amt = round(sum(c["prev_balance"] for c in closed_90_claims), 2)
+    closed_u90_amt = round(sum(c["prev_balance"] for c in closed_under_90_claims), 2)
+
+    return {
+        "available": True,
+        "client_id": client_id,
+        "client_code": client_row["client_code"],
+        "client_name": client_row["client_name"],
+        "batches": batches,
+        "previous_batch": {
+            "id": prev_b["id"],
+            "batch_code": prev_b["batch_code"],
+            "file_name": prev_b["file_name"],
+            "uploaded_at": prev_b["uploaded_at"],
+            "claim_count": len(prev_rows),
+            "total_ar": round(prev_tot, 2),
+            "ar_90_plus": round(prev_90, 2),
+            "pct_90_plus": prev_pct,
+        },
+        "current_batch": {
+            "id": curr_b["id"],
+            "batch_code": curr_b["batch_code"],
+            "file_name": curr_b["file_name"],
+            "uploaded_at": curr_b["uploaded_at"],
+            "claim_count": len(curr_rows),
+            "total_ar": round(curr_tot, 2),
+            "ar_90_plus": round(curr_90, 2),
+            "pct_90_plus": curr_pct,
+        },
+        "closed_90_plus": {
+            "count": len(closed_90_claims),
+            "amount": closed_90_amt,
+            "claims": sorted(closed_90_claims, key=lambda x: x["prev_balance"], reverse=True),
+        },
+        "closed_under_90": {
+            "count": len(closed_under_90_claims),
+            "amount": closed_u90_amt,
+            "claims": sorted(closed_under_90_claims, key=lambda x: x["prev_balance"], reverse=True),
+        },
+        "total_closed_count": len(closed_90_claims) + len(closed_under_90_claims),
+        "total_closed_amount": round(closed_90_amt + closed_u90_amt, 2),
+        "new_claims_90_plus_count": new_90_cnt,
+        "new_claims_under_90_count": new_under_90_cnt,
+        "carried_over_count": carried_over,
+        "rolled_into_90_plus_count": rolled_into_90,
+        "net_90_ar_change": round(curr_90 - prev_90, 2),
     }

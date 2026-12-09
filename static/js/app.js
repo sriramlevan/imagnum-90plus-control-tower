@@ -1247,7 +1247,7 @@ async function renderAgingUpload(root) {
             <input type="file" id="aging-file-input" accept=".csv,.tsv,.xlsx" class="hidden" />
             <div style="font-size:28px;margin-bottom:6px">&#8679;</div>
             <strong>Click to select or drag &amp; drop Weekly Aging Report (.csv, .tsv, .xlsx)</strong>
-            <div style="font-size:12px;color:#64748b;margin-top:4px">Supports Claim ID, Payer, DOS, Aging Days, Aging Bucket, Claim Balance, Worked By, Priority, Inventory Status, Action Code, Status Code, Nearing TFL, Exceeding TFL</div>
+            <div style="font-size:12px;color:#64748b;margin-top:4px">Supports Claim ID, Client / Client Code, Payer, Location, DOS, Claim Balance, Aging Days, Aging Bucket, Action Code, Status Code, Nearing TFL, Exceeding TFL</div>
           </div>
           <div id="upload-result-box" style="margin-top:12px"></div>
         `
@@ -1259,9 +1259,9 @@ async function renderAgingUpload(root) {
         <div class="card-header"><h3 class="card-title">Supported BRD Column Mapping</h3></div>
         <div style="display:flex;flex-wrap:wrap;gap:6px">
           ${[
-            "Claim ID", "Client / Client Code", "Payer", "Provider", "Location", "DOS",
-            "Billed Amount", "Claim Balance", "Aging Days", "Aging Bucket", "Worked By",
-            "Priority", "Inventory Status", "Action Code", "Status Code", "Nearing TFL", "Exceeding TFL",
+            "Claim ID", "Client / Client Code", "Payer", "Location", "DOS",
+            "Claim Balance", "Aging Days", "Aging Bucket",
+            "Action Code", "Status Code", "Nearing TFL", "Exceeding TFL",
           ]
             .map((col) => `<span class="badge badge-info">&#10003; ${col}</span>`)
             .join("")}
@@ -1352,10 +1352,10 @@ async function renderAgingUpload(root) {
 
   document.getElementById("dl-sample-csv")?.addEventListener("click", () => {
     const csv = [
-      "Claim ID,Client Code,Payer,Provider,Location,DOS,Billed Amount,Claim Balance,Aging Days,Aging Bucket,Worked By,Priority,Inventory Status,Action Code,Status Code,Nearing TFL,Exceeding TFL",
-      "CLM-UPL-9001,CLT-001,UnitedHealthcare,Dr. Elena Vance,Main Campus Clinic,2026-07-15,18500,14200,146,121-180,,Critical,No Touch,AUTH_RETRO,CO-197 Pre-Auth,Yes,No",
-      "CLM-UPL-9002,CLT-001,Aetna,Dr. Marcus Thorne,North Surgical Pavilion,2026-05-10,9800,7450,212,180+,Priya Nair,Critical,Escalated,ESC_PAYER,CO-50 Med Necessity,No,Yes",
-      "CLM-UPL-9003,CLT-002,BlueCross BlueShield,Dr. Aisha Rahman,Downtown Outpatient,2026-08-22,4200,3100,108,91-120,Liam Carter,High,In Progress,REBILL,CO-16 Missing Info,No,No",
+      "Claim ID,Client Code,Payer,Location,DOS,Claim Balance,Aging Days,Aging Bucket,Action Code,Status Code,Nearing TFL,Exceeding TFL",
+      "CLM-UPL-9001,CLT-001,UnitedHealthcare,Main Campus Clinic,2026-07-15,14200,146,121-180,AUTH_RETRO,CO-197 Pre-Auth,Yes,No",
+      "CLM-UPL-9002,CLT-001,Aetna,North Surgical Pavilion,2026-05-10,7450,212,180+,ESC_PAYER,CO-50 Med Necessity,No,Yes",
+      "CLM-UPL-9003,CLT-002,BlueCross BlueShield,Downtown Outpatient,2026-08-22,3100,108,91-120,REBILL,CO-16 Missing Info,No,No",
     ].join("\n");
     const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
     const url = URL.createObjectURL(blob);

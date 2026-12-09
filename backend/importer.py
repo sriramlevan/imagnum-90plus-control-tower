@@ -283,14 +283,14 @@ def import_aging_file(
             errors.append(f"Row {idx}: No target client available")
             continue
 
-        payer = str(norm.get("payer") or "UnitedHealthcare").strip() or "UnitedHealthcare"
-        provider = str(norm.get("provider") or "Dr. Elena Vance").strip() or "Dr. Elena Vance"
-        location = str(norm.get("location") or "Main Campus Clinic").strip() or "Main Campus Clinic"
+        payer = str(norm.get("payer") or "Unspecified").strip() or "Unspecified"
+        provider = str(norm.get("provider") or "").strip()
+        location = str(norm.get("location") or "").strip()
         aging_days = _parse_int(norm.get("aging_days"), 95)
         aging_bucket = str(norm.get("aging_bucket") or "").strip() or bucket_from_days(aging_days)
         dos = str(norm.get("dos") or "").strip() or (today - timedelta(days=aging_days)).isoformat()
         claim_balance = _parse_float(norm.get("claim_balance"), 0.0)
-        billed_amount = _parse_float(norm.get("billed_amount"), round(claim_balance * 1.3, 2))
+        billed_amount = _parse_float(norm.get("billed_amount"), claim_balance)
         worked_by = str(norm.get("worked_by") or "").strip()
         inv_status = str(norm.get("inventory_status") or "").strip()
         if not inv_status:

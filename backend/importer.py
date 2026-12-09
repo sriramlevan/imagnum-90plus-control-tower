@@ -235,10 +235,11 @@ def import_aging_file(
         INSERT INTO aging_uploads (
             batch_code, file_name, client_id, uploaded_by, total_rows, status, notes
         ) VALUES (?, ?, ?, ?, ?, 'Processing', ?)
+        RETURNING id
         """,
         (batch_code, file_name, default_client_id, uploaded_by, len(raw_rows), notes),
     )
-    batch_id = cur.lastrowid
+    batch_id = cur.fetchone()[0]
 
     inserted = 0
     updated = 0
@@ -316,7 +317,7 @@ def import_aging_file(
                     client_id=?, payer=?, provider=?, location=?, dos=?, billed_amount=?, claim_balance=?,
                     aging_days=?, aging_bucket=?, worked_by=?, last_touch_date=?, priority=?, inventory_status=?,
                     action_code=?, status_code=?, nearing_tfl=?, exceeding_tfl=?, tfl_days_remaining=?,
-                    upload_batch_id=?, updated_at=datetime('now')
+                    upload_batch_id=?, updated_at=CURRENT_TIMESTAMP
                 WHERE claim_id=?
                 """,
                 (
@@ -350,9 +351,15 @@ def import_aging_file(
 
         conn.execute(
             """
-            INSERT OR REPLACE INTO upload_claim_snapshots (
+            INSERT INTO upload_claim_snapshots (
                 upload_batch_id, client_id, claim_id, payer, aging_days, aging_bucket, claim_balance, inventory_status
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT (upload_batch_id, claim_id) DO UPDATE SET
+                payer=excluded.payer,
+                aging_days=excluded.aging_days,
+                aging_bucket=excluded.aging_bucket,
+                claim_balance=excluded.claim_balance,
+                inventory_status=excluded.inventory_status
             """,
             (batch_id, cid, claim_id, payer, aging_days, aging_bucket, claim_balance, inv_status),
         )

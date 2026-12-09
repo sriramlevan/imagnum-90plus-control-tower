@@ -76,22 +76,129 @@ def get_db_path() -> Path:
     return Path(env_path) if env_path else DEFAULT_DB_PATH
 
 
+def get_database_url() -> str:
+    return (os.environ.get("DATABASE_URL") or "").strip()
+
+
+def _translate_qmarks(sql: str) -> str:
+    """Convert SQLite '?' placeholders to psycopg '%s' outside single-quoted literals."""
+    out: List[str] = []
+    in_quote = False
+    i = 0
+    while i < len(sql):
+        ch = sql[i]
+        if ch == "'":
+            out.append(ch)
+            if in_quote and i + 1 < len(sql) and sql[i + 1] == "'":
+                out.append("'")
+                i += 1
+            else:
+                in_quote = not in_quote
+        elif ch == "?" and not in_quote:
+            out.append("%s")
+        else:
+            out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+class CompatRow(dict):
+    """Dict row that also supports integer indexing like sqlite3.Row."""
+
+    def __init__(self, keys: List[str], values: Tuple[Any, ...]) -> None:
+        super().__init__(zip(keys, values))
+        self._vals = values
+
+    def __getitem__(self, key: Any) -> Any:
+        if isinstance(key, int):
+            return self._vals[key]
+        return super().__getitem__(key)
+
+
+class PGCursor:
+    def __init__(self, cur: Any) -> None:
+        self._cur = cur
+        self._keys = [d.name for d in cur.description] if cur.description else []
+
+    def fetchone(self) -> Optional[CompatRow]:
+        row = self._cur.fetchone()
+        if row is None:
+            return None
+        return CompatRow(self._keys, tuple(row))
+
+    def fetchall(self) -> List[CompatRow]:
+        rows = self._cur.fetchall()
+        return [CompatRow(self._keys, tuple(r)) for r in rows]
+
+    @property
+    def rowcount(self) -> int:
+        return self._cur.rowcount
+
+
+class PGConnection:
+    """Minimal sqlite3.Connection-compatible wrapper around psycopg."""
+
+    is_postgres = True
+
+    def __init__(self, raw_conn: Any) -> None:
+        self._conn = raw_conn
+
+    def execute(self, sql: str, params: Any = ()) -> PGCursor:
+        pg_sql = _translate_qmarks(sql)
+        cur = self._conn.cursor()
+        cur.execute(pg_sql, tuple(params) if params else None)
+        return PGCursor(cur)
+
+    def executemany(self, sql: str, seq_of_params: Any) -> None:
+        items = list(seq_of_params)
+        if not items:
+            return
+        pg_sql = _translate_qmarks(sql)
+        cur = self._conn.cursor()
+        cur.executemany(pg_sql, items)
+
+    def commit(self) -> None:
+        self._conn.commit()
+
+    def rollback(self) -> None:
+        self._conn.rollback()
+
+    def close(self) -> None:
+        self._conn.close()
+
+
 @contextmanager
-def get_conn(db_path: Optional[Path] = None) -> Iterator[sqlite3.Connection]:
+def get_conn(db_path: Optional[Path] = None) -> Iterator[Any]:
+    db_url = get_database_url() if db_path is None else ""
+    if db_url.startswith(("postgres://", "postgresql://")):
+        import psycopg
+
+        raw = psycopg.connect(db_url)
+        conn: Any = PGConnection(raw)
+        try:
+            yield conn
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+        return
+
     path = db_path or get_db_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(path), check_same_thread=False)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA foreign_keys = ON")
-    conn.execute("PRAGMA journal_mode = WAL")
+    sconn = sqlite3.connect(str(path), check_same_thread=False)
+    sconn.row_factory = sqlite3.Row
+    sconn.execute("PRAGMA foreign_keys = ON")
+    sconn.execute("PRAGMA journal_mode = WAL")
     try:
-        yield conn
-        conn.commit()
+        yield sconn
+        sconn.commit()
     except Exception:
-        conn.rollback()
+        sconn.rollback()
         raise
     finally:
-        conn.close()
+        sconn.close()
 
 
 def bucket_from_days(aging_days: int) -> str:
@@ -108,7 +215,204 @@ def bucket_from_days(aging_days: int) -> str:
     return "180+"
 
 
-def init_schema(conn: sqlite3.Connection) -> None:
+def _init_postgres_schema(conn: Any) -> None:
+    stmts = [
+        """CREATE TABLE IF NOT EXISTS clients (
+            id SERIAL PRIMARY KEY,
+            client_code TEXT NOT NULL UNIQUE,
+            client_name TEXT NOT NULL,
+            specialty TEXT NOT NULL,
+            region TEXT NOT NULL,
+            ops_manager TEXT NOT NULL,
+            supervisor TEXT NOT NULL,
+            target_90_pct DOUBLE PRECISION NOT NULL DEFAULT 5.0,
+            high_dollar_threshold DOUBLE PRECISION NOT NULL DEFAULT 5000.0,
+            tfl_warning_days INTEGER NOT NULL DEFAULT 30,
+            status TEXT NOT NULL DEFAULT 'Active',
+            created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )""",
+        """CREATE TABLE IF NOT EXISTS users (
+            id SERIAL PRIMARY KEY,
+            username TEXT NOT NULL UNIQUE,
+            full_name TEXT NOT NULL,
+            email TEXT NOT NULL UNIQUE,
+            role TEXT NOT NULL,
+            password_hash TEXT NOT NULL DEFAULT '',
+            assigned_clients TEXT NOT NULL DEFAULT 'ALL',
+            is_active SMALLINT NOT NULL DEFAULT 1,
+            last_login_at TEXT DEFAULT '',
+            created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )""",
+        "ALTER TABLE users ADD COLUMN IF NOT EXISTS password_hash TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE users ADD COLUMN IF NOT EXISTS last_login_at TEXT DEFAULT ''",
+        """CREATE TABLE IF NOT EXISTS aging_uploads (
+            id SERIAL PRIMARY KEY,
+            batch_code TEXT NOT NULL UNIQUE,
+            file_name TEXT NOT NULL,
+            client_id INTEGER REFERENCES clients(id),
+            uploaded_by TEXT NOT NULL,
+            total_rows INTEGER NOT NULL DEFAULT 0,
+            inserted_rows INTEGER NOT NULL DEFAULT 0,
+            updated_rows INTEGER NOT NULL DEFAULT 0,
+            rejected_rows INTEGER NOT NULL DEFAULT 0,
+            total_ar_amount DOUBLE PRECISION NOT NULL DEFAULT 0,
+            ar_90_plus_amount DOUBLE PRECISION NOT NULL DEFAULT 0,
+            status TEXT NOT NULL DEFAULT 'Completed',
+            notes TEXT DEFAULT '',
+            uploaded_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )""",
+        """CREATE TABLE IF NOT EXISTS claims (
+            id SERIAL PRIMARY KEY,
+            claim_id TEXT NOT NULL UNIQUE,
+            client_id INTEGER NOT NULL REFERENCES clients(id),
+            payer TEXT NOT NULL,
+            provider TEXT NOT NULL,
+            location TEXT NOT NULL,
+            dos TEXT NOT NULL,
+            billed_amount DOUBLE PRECISION NOT NULL,
+            claim_balance DOUBLE PRECISION NOT NULL,
+            aging_days INTEGER NOT NULL,
+            aging_bucket TEXT NOT NULL,
+            worked_by TEXT NOT NULL DEFAULT '',
+            last_touch_date TEXT DEFAULT '',
+            priority TEXT NOT NULL DEFAULT 'Medium',
+            inventory_status TEXT NOT NULL DEFAULT 'No Touch',
+            action_code TEXT NOT NULL DEFAULT '',
+            status_code TEXT NOT NULL DEFAULT '',
+            nearing_tfl SMALLINT NOT NULL DEFAULT 0,
+            exceeding_tfl SMALLINT NOT NULL DEFAULT 0,
+            tfl_days_remaining INTEGER NOT NULL DEFAULT 90,
+            upload_batch_id INTEGER REFERENCES aging_uploads(id),
+            created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )""",
+        "CREATE INDEX IF NOT EXISTS idx_claims_client ON claims(client_id)",
+        "CREATE INDEX IF NOT EXISTS idx_claims_bucket ON claims(aging_bucket)",
+        "CREATE INDEX IF NOT EXISTS idx_claims_payer ON claims(payer)",
+        "CREATE INDEX IF NOT EXISTS idx_claims_status ON claims(inventory_status)",
+        "CREATE INDEX IF NOT EXISTS idx_claims_tfl ON claims(nearing_tfl, exceeding_tfl)",
+        """CREATE TABLE IF NOT EXISTS upload_claim_snapshots (
+            id SERIAL PRIMARY KEY,
+            upload_batch_id INTEGER NOT NULL REFERENCES aging_uploads(id),
+            client_id INTEGER NOT NULL REFERENCES clients(id),
+            claim_id TEXT NOT NULL,
+            payer TEXT NOT NULL,
+            aging_days INTEGER NOT NULL,
+            aging_bucket TEXT NOT NULL,
+            claim_balance DOUBLE PRECISION NOT NULL,
+            inventory_status TEXT NOT NULL DEFAULT 'No Touch',
+            UNIQUE(upload_batch_id, claim_id)
+        )""",
+        "CREATE INDEX IF NOT EXISTS idx_snap_batch_client ON upload_claim_snapshots(upload_batch_id, client_id)",
+        """CREATE TABLE IF NOT EXISTS findings (
+            id SERIAL PRIMARY KEY,
+            finding_code TEXT NOT NULL UNIQUE,
+            client_id INTEGER NOT NULL REFERENCES clients(id),
+            claim_id TEXT DEFAULT '',
+            title TEXT NOT NULL,
+            category TEXT NOT NULL,
+            severity TEXT NOT NULL,
+            ar_impact DOUBLE PRECISION NOT NULL DEFAULT 0,
+            owner TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'Open',
+            description TEXT DEFAULT '',
+            ai_generated SMALLINT NOT NULL DEFAULT 0,
+            created_by TEXT NOT NULL,
+            created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )""",
+        """CREATE TABLE IF NOT EXISTS rcas (
+            id SERIAL PRIMARY KEY,
+            rca_code TEXT NOT NULL UNIQUE,
+            finding_id INTEGER REFERENCES findings(id),
+            client_id INTEGER NOT NULL REFERENCES clients(id),
+            payer TEXT NOT NULL,
+            root_cause_category TEXT NOT NULL,
+            why_summary TEXT NOT NULL,
+            corrective_plan TEXT NOT NULL,
+            preventive_control TEXT DEFAULT '',
+            owner TEXT NOT NULL,
+            target_date TEXT DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'In Review',
+            created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )""",
+        """CREATE TABLE IF NOT EXISTS actions (
+            id SERIAL PRIMARY KEY,
+            action_code_ref TEXT NOT NULL UNIQUE,
+            client_id INTEGER NOT NULL REFERENCES clients(id),
+            finding_id INTEGER REFERENCES findings(id),
+            rca_id INTEGER REFERENCES rcas(id),
+            claim_id TEXT DEFAULT '',
+            title TEXT NOT NULL,
+            action_type TEXT NOT NULL,
+            priority TEXT NOT NULL,
+            owner TEXT NOT NULL,
+            due_date TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'Open',
+            expected_recovery DOUBLE PRECISION NOT NULL DEFAULT 0,
+            notes TEXT DEFAULT '',
+            created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )""",
+        """CREATE TABLE IF NOT EXISTS recoveries (
+            id SERIAL PRIMARY KEY,
+            recovery_code TEXT NOT NULL UNIQUE,
+            client_id INTEGER NOT NULL REFERENCES clients(id),
+            claim_id TEXT DEFAULT '',
+            payer TEXT NOT NULL,
+            collector TEXT NOT NULL,
+            recovery_date TEXT NOT NULL,
+            expected_amount DOUBLE PRECISION NOT NULL,
+            recovered_amount DOUBLE PRECISION NOT NULL,
+            recovery_channel TEXT NOT NULL,
+            notes TEXT DEFAULT '',
+            created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )""",
+        """CREATE TABLE IF NOT EXISTS escalations (
+            id SERIAL PRIMARY KEY,
+            escalation_code TEXT NOT NULL UNIQUE,
+            client_id INTEGER NOT NULL REFERENCES clients(id),
+            claim_id TEXT DEFAULT '',
+            payer TEXT NOT NULL,
+            recipient_email TEXT NOT NULL,
+            recipient_role TEXT NOT NULL,
+            subject TEXT NOT NULL,
+            email_body TEXT NOT NULL,
+            escalation_level TEXT NOT NULL,
+            ar_at_risk DOUBLE PRECISION NOT NULL DEFAULT 0,
+            status TEXT NOT NULL DEFAULT 'Sent',
+            sla_due_date TEXT DEFAULT '',
+            sent_by TEXT NOT NULL,
+            sent_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )""",
+        """CREATE TABLE IF NOT EXISTS monthly_trends (
+            id SERIAL PRIMARY KEY,
+            month_label TEXT NOT NULL,
+            client_id INTEGER REFERENCES clients(id),
+            total_ar DOUBLE PRECISION NOT NULL,
+            ar_90_plus DOUBLE PRECISION NOT NULL,
+            pct_90_plus DOUBLE PRECISION NOT NULL,
+            recovered_amount DOUBLE PRECISION NOT NULL
+        )""",
+        """CREATE TABLE IF NOT EXISTS audit_logs (
+            id SERIAL PRIMARY KEY,
+            actor_name TEXT NOT NULL,
+            actor_role TEXT NOT NULL,
+            module TEXT NOT NULL,
+            action TEXT NOT NULL,
+            entity_ref TEXT DEFAULT '',
+            details TEXT DEFAULT '',
+            created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )""",
+    ]
+    for s in stmts:
+        conn.execute(s)
+
+
+def init_schema(conn: Any) -> None:
+    if getattr(conn, "is_postgres", False):
+        _init_postgres_schema(conn)
+        return
     conn.executescript(
         """
         CREATE TABLE IF NOT EXISTS clients (
@@ -312,7 +616,7 @@ def init_schema(conn: sqlite3.Connection) -> None:
     )
 
 
-    # Safe migrations for pre-existing databases
+    # Safe migrations for pre-existing SQLite databases
     u_cols = {r[1] for r in conn.execute("PRAGMA table_info(users)").fetchall()}
     if "password_hash" not in u_cols:
         conn.execute("ALTER TABLE users ADD COLUMN password_hash TEXT NOT NULL DEFAULT ''")
@@ -704,12 +1008,13 @@ def seed_database(conn: sqlite3.Connection) -> None:
         clm_ref = sample_claim[0] if sample_claim else ""
         owner = collectors[i % len(collectors)]
         f_code = f"FND-2026-{i:03d}"
-        conn.execute(
+        cur = conn.execute(
             """
             INSERT INTO findings (
                 finding_code, client_id, claim_id, title, category, severity,
                 ar_impact, owner, status, description, ai_generated, created_by
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            RETURNING id
             """,
             (
                 f_code, cid, clm_ref, title, cat, sev, impact, owner, status,
@@ -718,7 +1023,7 @@ def seed_database(conn: sqlite3.Connection) -> None:
                 "Maya Patel",
             ),
         )
-        finding_ids.append(conn.execute("SELECT last_insert_rowid()").fetchone()[0])
+        finding_ids.append(cur.fetchone()[0])
 
     # 5. Seed RCAs (10 structured Root Cause Analyses)
     rca_data = [
@@ -750,16 +1055,17 @@ def seed_database(conn: sqlite3.Connection) -> None:
     rca_ids = []
     for i, (fid, cid, payer, cat, why, plan, prev, owner, status) in enumerate(rca_data, start=1):
         t_date = (today + timedelta(days=7 * i)).isoformat()
-        conn.execute(
+        cur = conn.execute(
             """
             INSERT INTO rcas (
                 rca_code, finding_id, client_id, payer, root_cause_category,
                 why_summary, corrective_plan, preventive_control, owner, target_date, status
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            RETURNING id
             """,
             (f"RCA-2026-{i:03d}", fid, cid, payer, cat, why, plan, prev, owner, t_date, status),
         )
-        rca_ids.append(conn.execute("SELECT last_insert_rowid()").fetchone()[0])
+        rca_ids.append(cur.fetchone()[0])
 
     # 6. Seed Actions (16 concrete corrective & claim-level actions)
     action_templates = [
@@ -984,9 +1290,9 @@ def build_claim_where(filters: Dict[str, Any], include_resolved: bool = False) -
         clauses.append("c.aging_days > 90")
 
     if filters.get("search"):
-        q = f"%{filters['search'].strip()}%"
+        q = f"%{filters['search'].strip().lower()}%"
         clauses.append(
-            "(c.claim_id LIKE ? OR c.payer LIKE ? OR cl.client_name LIKE ? OR c.status_code LIKE ? OR c.worked_by LIKE ?)"
+            "(LOWER(c.claim_id) LIKE ? OR LOWER(c.payer) LIKE ? OR LOWER(cl.client_name) LIKE ? OR LOWER(c.status_code) LIKE ? OR LOWER(c.worked_by) LIKE ?)"
         )
         params.extend([q, q, q, q, q])
 

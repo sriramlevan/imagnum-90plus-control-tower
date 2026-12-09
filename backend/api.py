@@ -25,6 +25,7 @@ from backend.db import (
     build_claim_where,
     get_app_env,
     get_conn,
+    get_database_url,
     log_audit,
     sync_current_month_trend,
 )
@@ -296,12 +297,14 @@ def handle_api_request(
             c_cnt = conn.execute("SELECT COUNT(*) FROM clients").fetchone()[0]
             clm_cnt = conn.execute("SELECT COUNT(*) FROM claims").fetchone()[0]
             env_mode = get_app_env()
+            db_engine = "postgres" if get_database_url().startswith(("postgres://", "postgresql://")) else "sqlite"
             st, ct, bd = _json_resp(
                 200,
                 {
                     "status": "ok",
                     "app": "iMagnum 90+ AR Control Tower",
                     "env_mode": env_mode,
+                    "db_engine": db_engine,
                     "clients_count": c_cnt,
                     "claims_count": clm_cnt,
                     "target_90_pct": 5.0,
@@ -345,7 +348,7 @@ def handle_api_request(
                 "role": normalize_role(row["role"]),
                 "assigned_clients": row["assigned_clients"],
             }
-            conn.execute("UPDATE users SET last_login_at = datetime('now') WHERE id = ?", (row["id"],))
+            conn.execute("UPDATE users SET last_login_at = CURRENT_TIMESTAMP WHERE id = ?", (row["id"],))
             log_audit(conn, user_dict["full_name"], user_dict["role"], "Auth", "USER_LOGIN", user_dict["username"], "Signed into Control Tower")
             token = create_session_token(user_dict)
             st, ct, bd = _json_resp(
@@ -396,17 +399,20 @@ def handle_api_request(
                 st, ct, bd = _json_resp(400, {"error": "Password must be at least 6 characters."})
                 return st, ct, bd, extra_headers
             try:
-                conn.execute(
+                cur = conn.execute(
                     """
                     INSERT INTO users (username, full_name, email, role, password_hash, assigned_clients, is_active)
                     VALUES (?, ?, ?, ?, ?, ?, 1)
+                    RETURNING id
                     """,
                     (username, full_name, email, u_role, hash_password(password), data.get("assigned_clients") or "ALL"),
                 )
-            except sqlite3.IntegrityError:
-                st, ct, bd = _json_resp(409, {"error": "Username or email already exists."})
-                return st, ct, bd, extra_headers
-            new_id = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+                new_id = cur.fetchone()[0]
+            except Exception as exc:
+                if isinstance(exc, sqlite3.IntegrityError) or getattr(exc, "sqlstate", None) == "23505" or "unique" in str(exc).lower():
+                    st, ct, bd = _json_resp(409, {"error": "Username or email already exists."})
+                    return st, ct, bd, extra_headers
+                raise
             log_audit(conn, actor, role, "User Management", "USER_CREATED", username, f"Role={u_role}; Email={email}")
             st, ct, bd = _json_resp(201, {"id": new_id, "username": username, "full_name": full_name, "email": email, "role": u_role})
             return st, ct, bd, extra_headers
@@ -658,27 +664,34 @@ def handle_api_request(
             if not code or not name:
                 st, ct, bd = _json_resp(400, {"error": "client_code and client_name are required."})
                 return st, ct, bd, extra_headers
-            conn.execute(
-                """
-                INSERT INTO clients (
-                    client_code, client_name, specialty, region, ops_manager, supervisor,
-                    target_90_pct, high_dollar_threshold, tfl_warning_days, status
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    code,
-                    name,
-                    data.get("specialty") or "Multi-Specialty",
-                    data.get("region") or "Southwest",
-                    data.get("ops_manager") or "Maya Patel",
-                    data.get("supervisor") or "Derek Vance",
-                    float(data.get("target_90_pct") or 5.0),
-                    float(data.get("high_dollar_threshold") or 5000.0),
-                    int(data.get("tfl_warning_days") or 30),
-                    data.get("status") or "Active",
-                ),
-            )
-            new_id = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+            try:
+                cur = conn.execute(
+                    """
+                    INSERT INTO clients (
+                        client_code, client_name, specialty, region, ops_manager, supervisor,
+                        target_90_pct, high_dollar_threshold, tfl_warning_days, status
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    RETURNING id
+                    """,
+                    (
+                        code,
+                        name,
+                        data.get("specialty") or "Multi-Specialty",
+                        data.get("region") or "Southwest",
+                        data.get("ops_manager") or "Maya Patel",
+                        data.get("supervisor") or "Derek Vance",
+                        float(data.get("target_90_pct") or 5.0),
+                        float(data.get("high_dollar_threshold") or 5000.0),
+                        int(data.get("tfl_warning_days") or 30),
+                        data.get("status") or "Active",
+                    ),
+                )
+                new_id = cur.fetchone()[0]
+            except Exception as exc:
+                if isinstance(exc, sqlite3.IntegrityError) or getattr(exc, "sqlstate", None) == "23505" or "unique" in str(exc).lower():
+                    st, ct, bd = _json_resp(409, {"error": "Client code already exists."})
+                    return st, ct, bd, extra_headers
+                raise
             log_audit(conn, actor, role, "Client Master", "CLIENT_CREATED", code, f"Created client {name}")
             st, ct, bd = _json_resp(201, {"id": new_id, "client_code": code, "client_name": name})
             return st, ct, bd, extra_headers
@@ -817,7 +830,7 @@ def handle_api_request(
                 """
                 UPDATE claims
                 SET worked_by=?, inventory_status=?, action_code=?, priority=?, status_code=?,
-                    last_touch_date=?, updated_at=datetime('now')
+                    last_touch_date=?, updated_at=CURRENT_TIMESTAMP
                 WHERE claim_id=?
                 """,
                 (worked_by, inv_status, action_code, priority, status_code, last_touch, claim_id),
@@ -851,12 +864,12 @@ def handle_api_request(
             for cid in claim_ids:
                 if action_code:
                     conn.execute(
-                        "UPDATE claims SET worked_by=?, inventory_status=?, action_code=?, last_touch_date=?, updated_at=datetime('now') WHERE claim_id=?",
+                        "UPDATE claims SET worked_by=?, inventory_status=?, action_code=?, last_touch_date=?, updated_at=CURRENT_TIMESTAMP WHERE claim_id=?",
                         (worked_by, inv_status, action_code, today_str, cid),
                     )
                 else:
                     conn.execute(
-                        "UPDATE claims SET worked_by=?, inventory_status=?, last_touch_date=?, updated_at=datetime('now') WHERE claim_id=?",
+                        "UPDATE claims SET worked_by=?, inventory_status=?, last_touch_date=?, updated_at=CURRENT_TIMESTAMP WHERE claim_id=?",
                         (worked_by, inv_status, today_str, cid),
                     )
             log_audit(conn, actor, role, "No Touch Inventory", "BULK_ASSIGN", f"{len(claim_ids)} claims", f"Assigned to {worked_by}")
@@ -997,7 +1010,7 @@ def handle_api_request(
             fid = int(path.split("/api/findings/", 1)[1])
             data = parse_json_body()
             conn.execute(
-                "UPDATE findings SET status=COALESCE(?, status), owner=COALESCE(?, owner), updated_at=datetime('now') WHERE id=?",
+                "UPDATE findings SET status=COALESCE(?, status), owner=COALESCE(?, owner), updated_at=CURRENT_TIMESTAMP WHERE id=?",
                 (data.get("status"), data.get("owner"), fid),
             )
             log_audit(conn, actor, role, "Findings", "FINDING_UPDATED", f"Finding #{fid}", f"Status={data.get('status')}")
@@ -1128,7 +1141,7 @@ def handle_api_request(
             aid = int(path.split("/api/actions/", 1)[1])
             data = parse_json_body()
             conn.execute(
-                "UPDATE actions SET status=COALESCE(?, status), owner=COALESCE(?, owner), updated_at=datetime('now') WHERE id=?",
+                "UPDATE actions SET status=COALESCE(?, status), owner=COALESCE(?, owner), updated_at=CURRENT_TIMESTAMP WHERE id=?",
                 (data.get("status"), data.get("owner"), aid),
             )
             log_audit(conn, actor, role, "Action Tracker", "ACTION_UPDATED", f"Action #{aid}", f"Status={data.get('status')}")

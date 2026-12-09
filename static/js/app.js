@@ -39,7 +39,7 @@ const FILTER_SELECT_IDS = [
   "aging_bucket",
   "inventory_status",
   "priority",
-  "provider",
+  "tfl_status",
   "location",
   "collector",
   "status_code",
@@ -275,7 +275,7 @@ async function loadFilterOptions() {
   const cltFirst = document.getElementById("f-client_id")?.options?.[0];
   if (cltFirst) cltFirst.textContent = `All Clients (${opts.clients.length})`;
   fillSelect("f-payer", opts.payers, (x) => x, (x) => x);
-  fillSelect("f-provider", opts.providers, (x) => x, (x) => x);
+  fillSelect("f-tfl_status", opts.tfl_statuses || [], (x) => x, (x) => x);
   fillSelect("f-location", opts.locations, (x) => x, (x) => x);
   fillSelect("f-collector", opts.collectors, (x) => x, (x) => x);
   fillSelect("f-priority", opts.priorities, (x) => x, (x) => x);
@@ -520,7 +520,7 @@ async function renderExecutiveDashboard(root) {
         <table>
           <thead>
             <tr>
-              <th>AI Score</th><th>Claim ID</th><th>Client</th><th>Payer</th><th>Age</th>
+              <th>AI Score</th><th>Visit/Claim #</th><th>MRN / Chart #</th><th>Client</th><th>Payer</th><th>Age</th>
               <th>Balance</th><th>Status Code</th><th>AI Next Action</th><th>Est. Recovery</th><th>Quick Actions</th>
             </tr>
           </thead>
@@ -534,6 +534,7 @@ async function renderExecutiveDashboard(root) {
               <tr>
                 <td><span class="badge ${c.ai_score >= 80 ? "badge-danger" : "badge-ai"} num">${c.ai_score}/100</span></td>
                 <td><strong>${escapeHtml(c.claim_id)}</strong><div style="font-size:11px;color:#64748b">${escapeHtml(c.ai_rationale)}</div></td>
+                <td class="num">${escapeHtml(c.mrn_chart || "—")}</td>
                 <td>${escapeHtml(c.client_name)}</td>
                 <td>${escapeHtml(c.payer)}</td>
                 <td class="num">${c.aging_days}d ${c.exceeding_tfl ? '<span class="badge badge-danger">TFL Past</span>' : c.nearing_tfl ? `<span class="badge badge-warn">${c.tfl_days_remaining}d TFL</span>` : ""}</td>
@@ -550,7 +551,7 @@ async function renderExecutiveDashboard(root) {
               </tr>`
                     )
                     .join("")
-                : `<tr><td colspan="10" style="text-align:center;color:#64748b;padding:24px">No claims uploaded yet. Create a client in Client Master and upload your first aging file in Aging Upload.</td></tr>`
+                : `<tr><td colspan="11" style="text-align:center;color:#64748b;padding:24px">No claims uploaded yet. Create a client in Client Master and upload your first aging file in Aging Upload.</td></tr>`
             }
           </tbody>
         </table>
@@ -727,7 +728,7 @@ async function renderPriorityWorkQueue(root) {
         <table>
           <thead>
             <tr>
-              <th>AI Score</th><th>Claim ID</th><th>Client</th><th>Payer</th><th>Age / Bucket</th>
+              <th>AI Score</th><th>Visit/Claim #</th><th>MRN / Chart #</th><th>Client</th><th>Payer</th><th>Age / Bucket</th>
               <th>Balance</th><th>TFL Window</th><th>Worked By</th><th>Inv Status</th><th>Action Code</th><th>AI Next Action</th><th>Tools</th>
             </tr>
           </thead>
@@ -740,6 +741,7 @@ async function renderPriorityWorkQueue(root) {
                   <tr>
                     <td><span class="badge ${c.ai_score >= 80 ? "badge-danger" : "badge-ai"} num">${c.ai_score}</span></td>
                     <td><strong>${escapeHtml(c.claim_id)}</strong><div style="font-size:11px;color:#64748b">${escapeHtml(c.status_code)}</div></td>
+                    <td class="num">${escapeHtml(c.mrn_chart || "—")}</td>
                     <td>${escapeHtml(c.client_name)}</td>
                     <td>${escapeHtml(c.payer)}</td>
                     <td class="num">${c.aging_days}d <span class="badge badge-neutral">${escapeHtml(c.aging_bucket)}</span></td>
@@ -780,7 +782,7 @@ async function renderPriorityWorkQueue(root) {
                   </tr>`
                     )
                     .join("")
-                : `<tr><td colspan="12" style="text-align:center;color:#64748b;padding:24px">No claims in ${escapeHtml(tabKey)} bucket matching current filters.</td></tr>`
+                : `<tr><td colspan="13" style="text-align:center;color:#64748b;padding:24px">No claims in ${escapeHtml(tabKey)} bucket matching current filters.</td></tr>`
             }
           </tbody>
         </table>
@@ -900,7 +902,7 @@ async function renderClaimsQueue(root, queueType, heading) {
           <thead>
             <tr>
               ${queueType === "no_touch" ? '<th><input type="checkbox" id="chk-all-nt"/></th>' : ""}
-              <th>AI Score</th><th>Claim ID</th><th>Client</th><th>Payer</th><th>Age / Bucket</th>
+              <th>AI Score</th><th>Visit/Claim #</th><th>MRN / Chart #</th><th>Client</th><th>Payer</th><th>Age / Bucket</th>
               <th>Balance</th><th>TFL Window</th><th>Worked By</th><th>Inv Status</th><th>Action Code</th><th>AI Recommendation</th><th>Tools</th>
             </tr>
           </thead>
@@ -912,6 +914,7 @@ async function renderClaimsQueue(root, queueType, heading) {
                 ${queueType === "no_touch" ? `<td><input type="checkbox" class="nt-chk" value="${escapeHtml(c.claim_id)}"/></td>` : ""}
                 <td><span class="badge ${c.ai_score >= 80 ? "badge-danger" : "badge-ai"} num">${c.ai_score}</span></td>
                 <td><strong>${escapeHtml(c.claim_id)}</strong><div style="font-size:11px;color:#64748b">${escapeHtml(c.status_code)}</div></td>
+                <td class="num">${escapeHtml(c.mrn_chart || "—")}</td>
                 <td>${escapeHtml(c.client_name)}</td>
                 <td>${escapeHtml(c.payer)}</td>
                 <td class="num">${c.aging_days}d <span class="badge badge-neutral">${escapeHtml(c.aging_bucket)}</span></td>
@@ -1286,7 +1289,7 @@ async function renderAgingUpload(root) {
           canUpload
             ? `
           <div style="background:#ecfdf5;border:1px solid #a7f3d0;color:#065f46;padding:10px 12px;border-radius:8px;font-size:12px;margin-bottom:12px">
-            <strong>PHI Guard Active:</strong> This portal does not collect or store Patient Names, DOB, SSN, MRN, Member/Subscriber IDs, or patient contact details. Any patient PHI columns present in uploaded files are automatically stripped before ingestion.
+            <strong>PHI Guard Active:</strong> This portal does not collect or store Patient Names, DOB, SSN, Member/Subscriber IDs, or patient contact details. Any patient PHI columns present in uploaded files are automatically stripped before ingestion.
           </div>
           <div style="margin-bottom:12px">
             <div style="display:flex;justify-content:space-between;align-items:center">
@@ -1302,7 +1305,7 @@ async function renderAgingUpload(root) {
             <input type="file" id="aging-file-input" accept=".csv,.tsv,.xlsx" class="hidden" />
             <div style="font-size:28px;margin-bottom:6px">&#8679;</div>
             <strong>Click to select or drag &amp; drop Weekly Aging Report (.csv, .tsv, .xlsx)</strong>
-            <div style="font-size:12px;color:#64748b;margin-top:4px">Supports Claim ID, Client / Client Code, Payer, Location, DOS, Claim Balance, Aging Days, Aging Bucket, Action Code, Status Code, TFL Limit (auto-calculates Nearing TFL &le;15d &amp; TFL Exceeded)</div>
+            <div style="font-size:12px;color:#64748b;margin-top:4px">Supports Visit/Claim #, Client Code, MRN / Chart #, Payer, Location, DOS, Claim Balance, Aging Days, Aging Bucket, Action Code, Status Code, TFL Limit (auto-calculates Nearing TFL &le;15d &amp; TFL Exceeded)</div>
           </div>
           <div id="upload-result-box" style="margin-top:12px"></div>
         `
@@ -1314,7 +1317,7 @@ async function renderAgingUpload(root) {
         <div class="card-header"><h3 class="card-title">Supported BRD Column Mapping</h3></div>
         <div style="display:flex;flex-wrap:wrap;gap:6px">
           ${[
-            "Claim ID", "Client / Client Code", "Payer", "Location", "DOS",
+            "Visit/Claim #", "Client / Client Code", "MRN / Chart #", "Payer", "Location", "DOS",
             "Claim Balance", "Aging Days", "Aging Bucket",
             "Action Code", "Status Code", "TFL Limit (Auto Nearing/Exceeded)",
           ]
@@ -1322,7 +1325,7 @@ async function renderAgingUpload(root) {
             .join("")}
         </div>
         <div style="margin-top:12px;font-size:12px;color:#64748b">
-          <strong>Auto-Stripped Patient PHI Columns:</strong> Patient Name, DOB, SSN, MRN, Member/Subscriber ID, Address, Phone, Email, Guarantor, and Admit/Discharge Dates.
+          <strong>Auto-Stripped Patient PHI Columns:</strong> Patient Name, DOB, SSN, Member/Subscriber ID, Address, Phone, Email, Guarantor, and Admit/Discharge Dates.
         </div>
       </div>
     </section>
@@ -1407,11 +1410,11 @@ async function renderAgingUpload(root) {
 
   document.getElementById("dl-sample-csv")?.addEventListener("click", () => {
     const csv = [
-      "Claim ID,Client Code,Payer,Location,DOS,Claim Balance,Aging Days,Aging Bucket,Action Code,Status Code,TFL Limit",
-      "CLM-UPL-9001,CLT-001,UnitedHealthcare,Main Campus Clinic,01/01/2026,14200,343,180+,ESC_PAYER,Yet to address,180",
-      "CLM-UPL-9002,CLT-001,Aetna,North Surgical Pavilion,01/01/2026,7450,343,180+,APPEAL_L1,CO-50 Med Necessity,180",
-      "CLM-UPL-9003,CLT-002,BlueCross BlueShield,Downtown Outpatient,09/25/2026,3100,76,61-90,PAYER_CALL,Yet to address,90",
-      "CLM-UPL-9004,CLT-003,Cigna,Westside Imaging Center,09/20/2026,21800,81,61-90,APPEAL_L1,CO-50 Med Necessity,90",
+      "Visit/Claim #,Client Code,MRN / Chart #,Payer,Location,DOS,Claim Balance,Aging Days,Aging Bucket,Action Code,Status Code,TFL Limit",
+      "VST-9001,CLT-001,MRN-44101,UnitedHealthcare,Main Campus Clinic,01/01/2026,14200,343,180+,ESC_PAYER,Yet to address,180",
+      "VST-9002,CLT-001,MRN-44102,Aetna,North Surgical Pavilion,01/01/2026,7450,343,180+,APPEAL_L1,CO-50 Med Necessity,180",
+      "VST-9003,CLT-002,MRN-44103,BlueCross BlueShield,Downtown Outpatient,09/25/2026,3100,76,61-90,PAYER_CALL,Yet to address,90",
+      "VST-9004,CLT-003,MRN-44104,Cigna,Westside Imaging Center,09/20/2026,21800,81,61-90,APPEAL_L1,CO-50 Med Necessity,90",
     ].join("\n");
     const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
     const url = URL.createObjectURL(blob);
@@ -1511,7 +1514,7 @@ function renderWeeklyComparePanel(comp) {
         <h4 style="margin:0 0 8px;font-size:13.5px">Closed Claims — 90+ Aging Bucket (${c90.count})</h4>
         <div class="table-wrap">
           <table>
-            <thead><tr><th>Claim ID</th><th>Payer</th><th>Prior Age / Bucket</th><th>Closed Balance</th><th>Reason</th></tr></thead>
+            <thead><tr><th>Visit/Claim #</th><th>MRN / Chart #</th><th>Payer</th><th>Prior Age / Bucket</th><th>Closed Balance</th><th>Reason</th></tr></thead>
             <tbody>
               ${
                 c90.claims.length
@@ -1520,6 +1523,7 @@ function renderWeeklyComparePanel(comp) {
                         (x) => `
                     <tr>
                       <td><strong>${escapeHtml(x.claim_id)}</strong></td>
+                      <td class="num">${escapeHtml(x.mrn_chart || "—")}</td>
                       <td>${escapeHtml(x.payer)}</td>
                       <td class="num">${x.prev_aging_days}d <span class="badge badge-danger">${escapeHtml(x.prev_bucket)}</span></td>
                       <td class="num" style="color:#059669;font-weight:700">${fmtCurrency(x.prev_balance)}</td>
@@ -1527,7 +1531,7 @@ function renderWeeklyComparePanel(comp) {
                     </tr>`
                       )
                       .join("")
-                  : `<tr><td colspan="5" style="color:#64748b">No closed 90+ claims between these two files.</td></tr>`
+                  : `<tr><td colspan="6" style="color:#64748b">No closed 90+ claims between these two files.</td></tr>`
               }
             </tbody>
           </table>
@@ -1538,7 +1542,7 @@ function renderWeeklyComparePanel(comp) {
         <h4 style="margin:0 0 8px;font-size:13.5px">Closed Claims — Less Than 90 (&lt;90) Bucket (${cu90.count})</h4>
         <div class="table-wrap">
           <table>
-            <thead><tr><th>Claim ID</th><th>Payer</th><th>Prior Age / Bucket</th><th>Closed Balance</th><th>Reason</th></tr></thead>
+            <thead><tr><th>Visit/Claim #</th><th>MRN / Chart #</th><th>Payer</th><th>Prior Age / Bucket</th><th>Closed Balance</th><th>Reason</th></tr></thead>
             <tbody>
               ${
                 cu90.claims.length
@@ -1547,6 +1551,7 @@ function renderWeeklyComparePanel(comp) {
                         (x) => `
                     <tr>
                       <td><strong>${escapeHtml(x.claim_id)}</strong></td>
+                      <td class="num">${escapeHtml(x.mrn_chart || "—")}</td>
                       <td>${escapeHtml(x.payer)}</td>
                       <td class="num">${x.prev_aging_days}d <span class="badge badge-info">${escapeHtml(x.prev_bucket)}</span></td>
                       <td class="num" style="color:#059669;font-weight:700">${fmtCurrency(x.prev_balance)}</td>
@@ -1554,7 +1559,7 @@ function renderWeeklyComparePanel(comp) {
                     </tr>`
                       )
                       .join("")
-                  : `<tr><td colspan="5" style="color:#64748b">No closed &lt;90 claims between these two files.</td></tr>`
+                  : `<tr><td colspan="6" style="color:#64748b">No closed &lt;90 claims between these two files.</td></tr>`
               }
             </tbody>
           </table>
@@ -1943,7 +1948,7 @@ function openNewFindingModal(prefill = {}) {
     `<form id="frm-finding" class="form-grid">
       <div class="form-group full"><label>Client</label><select name="client_id" required>${clientOptionsHtml(prefill.client_id || "")}</select></div>
       <div class="form-group full"><label>Finding Title</label><input name="title" value="${prefill.claim_id ? `AI Risk Audit: ${escapeHtml(prefill.claim_id)} (${escapeHtml(prefill.status_code || "")})` : ""}" required/></div>
-      <div class="form-group"><label>Claim ID (Optional)</label><input name="claim_id" value="${escapeHtml(prefill.claim_id || "")}"/></div>
+      <div class="form-group"><label>Visit/Claim # (Optional)</label><input name="claim_id" value="${escapeHtml(prefill.claim_id || "")}"/></div>
       <div class="form-group"><label>AR Impact ($)</label><input name="ar_impact" type="number" step="0.01" value="${prefill.balance || 15000}"/></div>
       <div class="form-group"><label>Category</label><input name="category" value="Timely Filing"/></div>
       <div class="form-group"><label>Severity</label><select name="severity"><option>Critical</option><option>High</option><option>Medium</option></select></div>
@@ -2050,7 +2055,7 @@ async function openAiEscalationModal(prefill = {}) {
       <div class="form-group"><label>Payer</label><input name="payer" value="${escapeHtml(prefill.payer || "UnitedHealthcare")}" required/></div>
       <div class="form-group"><label>Recipient Email</label><input name="recipient_email" value="provider.relations@payer-ops.example" required/></div>
       <div class="form-group"><label>Escalation Level</label><input name="escalation_level" value="${escapeHtml(draft.level)}"/></div>
-      <div class="form-group"><label>Claim ID</label><input name="claim_id" value="${escapeHtml(prefill.claim_id || "")}"/></div>
+      <div class="form-group"><label>Visit/Claim #</label><input name="claim_id" value="${escapeHtml(prefill.claim_id || "")}"/></div>
       <div class="form-group"><label>AR at Risk ($)</label><input name="ar_at_risk" type="number" step="0.01" value="${prefill.balance || 15000}"/></div>
       <div class="form-group full"><label>Subject</label><input name="subject" value="${escapeHtml(draft.subject)}" required/></div>
       <div class="form-group full"><label>AI-Generated Escalation Body</label><textarea name="email_body" rows="7" required>${escapeHtml(draft.body)}</textarea></div>

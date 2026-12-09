@@ -49,6 +49,7 @@ const FILTER_SELECT_IDS = [
 async function init() {
   bindShellEvents();
   bindLoginEvents();
+  await loadAuthConfig();
   if (state.token) {
     try {
       await enterAuthenticatedApp();
@@ -59,6 +60,24 @@ async function init() {
     }
   }
   showLoginScreen();
+}
+
+async function loadAuthConfig() {
+  try {
+    const cfg = await apiFetch("/api/auth/config");
+    state.envMode = cfg.env_mode || "uat";
+    const demoBox = document.getElementById("login-demo-box");
+    const badge = document.getElementById("login-env-badge");
+    if (cfg.show_demo_logins) {
+      demoBox?.classList.remove("hidden");
+      if (badge) badge.innerHTML = `<span class="badge badge-info">UAT Environment (Sample Data)</span>`;
+    } else {
+      demoBox?.classList.add("hidden");
+      if (badge) badge.innerHTML = `<span class="badge badge-success">Live Production Environment &bull; Admin &amp; Authorized Users</span>`;
+    }
+  } catch {
+    // Fallback quietly
+  }
 }
 
 function showLoginScreen() {
@@ -495,10 +514,12 @@ async function renderExecutiveDashboard(root) {
             </tr>
           </thead>
           <tbody>
-            ${ai.top_claim_recommendations
-              .slice(0, 10)
-              .map(
-                (c) => `
+            ${
+              ai.top_claim_recommendations.length
+                ? ai.top_claim_recommendations
+                    .slice(0, 10)
+                    .map(
+                      (c) => `
               <tr>
                 <td><span class="badge ${c.ai_score >= 80 ? "badge-danger" : "badge-ai"} num">${c.ai_score}/100</span></td>
                 <td><strong>${escapeHtml(c.claim_id)}</strong><div style="font-size:11px;color:#64748b">${escapeHtml(c.ai_rationale)}</div></td>
@@ -516,8 +537,10 @@ async function renderExecutiveDashboard(root) {
                   </div>
                 </td>
               </tr>`
-              )
-              .join("")}
+                    )
+                    .join("")
+                : `<tr><td colspan="10" style="text-align:center;color:#64748b;padding:24px">No claims uploaded yet. Create a client in Client Master and upload your first aging file in Aging Upload.</td></tr>`
+            }
           </tbody>
         </table>
       </div>
@@ -1243,7 +1266,11 @@ async function renderAgingUpload(root) {
         </div>
         <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
           <select id="cmp-client-id" class="inline-select">
-            ${(state.options?.clients || []).map((c) => `<option value="${c.id}" ${Number(initialComp.client_id) === Number(c.id) ? "selected" : ""}>${escapeHtml(c.client_code)} — ${escapeHtml(c.client_name)}</option>`).join("")}
+            ${
+              (state.options?.clients || []).length
+                ? state.options.clients.map((c) => `<option value="${c.id}" ${Number(initialComp.client_id) === Number(c.id) ? "selected" : ""}>${escapeHtml(c.client_code)} — ${escapeHtml(c.client_name)}</option>`).join("")
+                : `<option value="">No clients yet — create a client first</option>`
+            }
           </select>
           <select id="cmp-curr-batch" class="inline-select"></select>
           <span style="font-size:12px;color:#64748b">vs</span>
@@ -1298,7 +1325,9 @@ async function renderAgingUpload(root) {
   };
 
   document.getElementById("cmp-client-id").addEventListener("change", async () => {
-    state.compareClientId = document.getElementById("cmp-client-id").value;
+    const val = document.getElementById("cmp-client-id").value;
+    if (!val) return;
+    state.compareClientId = val;
     const comp = await apiFetch(`/api/aging-uploads/compare?client_id=${state.compareClientId}`);
     renderWeeklyComparePanel(comp);
   });

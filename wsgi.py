@@ -85,6 +85,6 @@ def application(
     data = target.read_bytes()
     start_response(
         "200 OK",
-        [("Content-Type", ctype), ("Content-Length", str(len(data)))],
+        [("Content-Type", ctype), ("Content-Length", str(len(data))), ("Cache-Control", "no-store")],
     )
     return [data]

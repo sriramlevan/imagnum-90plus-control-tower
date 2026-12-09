@@ -119,6 +119,54 @@ html, body {
 }
 .tab-btn.active .badge { background: rgba(255,255,255,0.2); color: #fff; }
 
+/* Multi-Select Client Dropdown */
+.multi-dd { position: relative; }
+.multi-dd-trigger {
+  width: 100%;
+  padding: 8px 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  background: #fff;
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+.multi-dd-menu {
+  position: absolute;
+  top: calc(100% + 4px);
+  left: 0;
+  right: 0;
+  max-height: 220px;
+  overflow-y: auto;
+  background: #fff;
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  box-shadow: var(--shadow-md);
+  z-index: 95;
+  padding: 6px;
+}
+.multi-dd-search {
+  width: 100%;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  font-size: 12px;
+  margin-bottom: 6px;
+}
+.multi-dd-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  font-size: 12.5px;
+  cursor: pointer;
+}
+.multi-dd-item:hover { background: #f1f5f9; }
+
 /* App Shell */
 .app-shell {
   display: flex;

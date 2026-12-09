@@ -746,11 +746,11 @@ async function renderPriorityWorkQueue(root) {
                     <td class="num"><strong>${fmtCurrency(c.claim_balance)}</strong></td>
                     <td>${
                       c.exceeding_tfl
-                        ? `<span class="badge badge-danger">Exceeded (${Math.abs(c.tfl_days_remaining)}d)</span>`
+                        ? `<span class="badge badge-danger">${escapeHtml(c.tfl_status || "TFL Exceeded")} (${Math.abs(c.tfl_days_remaining)}d)</span>`
                         : c.nearing_tfl
-                        ? `<span class="badge badge-warn">${c.tfl_days_remaining}d left</span>`
-                        : `<span class="badge badge-neutral">${c.tfl_days_remaining}d</span>`
-                    }</td>
+                        ? `<span class="badge badge-warn">${escapeHtml(c.tfl_status || "Nearing TFL")} (${c.tfl_days_remaining}d left)</span>`
+                        : `<span class="badge badge-neutral">${c.tfl_days_remaining}d left</span>`
+                    }<div style="font-size:10.5px;color:#64748b">Limit: ${c.tfl_limit || 180}d</div></td>
                     <td>
                       <select class="inline-select clm-edit" data-cid="${escapeHtml(c.claim_id)}" data-field="worked_by" ${!canEdit ? "disabled" : ""}>
                         <option value="">Unassigned</option>
@@ -794,6 +794,17 @@ async function renderPriorityWorkQueue(root) {
       renderPriorityWorkQueue(root);
     });
   });
+  root.querySelectorAll(".tfl-filter-card").forEach((card) => {
+    card.addEventListener("click", () => {
+      state.tflSubFilter = state.tflSubFilter === card.dataset.tflq ? "" : card.dataset.tflq;
+      renderClaimsQueue(root, queueType, heading);
+    });
+  });
+  document.getElementById("clear-tfl-sub")?.addEventListener("click", () => {
+    state.tflSubFilter = "";
+    renderClaimsQueue(root, queueType, heading);
+  });
+
   root.querySelectorAll(".clm-edit").forEach((sel) => {
     sel.addEventListener("change", async () => {
       try {
@@ -818,11 +829,43 @@ async function renderPriorityWorkQueue(root) {
 /* ==================== 3, 4, 5. CLAIMS WORKQUEUES (HIGH DOLLAR / NO TOUCH / NEARING TFL) ==================== */
 async function renderClaimsQueue(root, queueType, heading) {
   const sort = queueType === "high_dollar" ? "claim_balance" : queueType === "tfl_all" ? "tfl" : "aging_days";
-  const q = buildQuery({ ...state.filters, queue: queueType, sort, page_size: 60 });
-  const data = await apiFetch(`/api/claims${q}`);
+  const activeQueue = queueType === "tfl_all" && state.tflSubFilter ? state.tflSubFilter : queueType;
+  const q = buildQuery({ ...state.filters, queue: activeQueue, sort, page_size: 60 });
+  const reqs = [apiFetch(`/api/claims${q}`)];
+  if (queueType === "tfl_all") {
+    reqs.push(apiFetch(`/api/claims/tfl-summary${buildQuery(state.filters)}`));
+  }
+  const [data, tflSumRes] = await Promise.all(reqs);
   const claims = data.claims || [];
   const totalBal = claims.reduce((acc, c) => acc + Number(c.claim_balance || 0), 0);
   const canEdit = hasPerm("edit_claims");
+
+  const tflCards = queueType === "tfl_all" && tflSumRes?.tfl_summary
+    ? (() => {
+        const ts = tflSumRes.tfl_summary;
+        const cards = [
+          { q: "tfl_exceeded_no_followup", label: "TFL Exceeded (No followup happen)", cls: "status-danger", info: ts["TFL Exceeded (No followup happen)"] || { count: 0, balance: 0 } },
+          { q: "tfl_exceeded_followup", label: "TFL Exceeded (Already followup happen)", cls: "status-warn", info: ts["TFL Exceeded (Already followup happen)"] || { count: 0, balance: 0 } },
+          { q: "tfl_nearing_no_followup", label: "Nearing TFL (No followup happen)", cls: "status-danger", info: ts["Nearing TFL (No followup happen)"] || { count: 0, balance: 0 } },
+          { q: "tfl_nearing_followup", label: "Nearing TFL (Already followup happen)", cls: "status-ai", info: ts["Nearing TFL (Already followup happen)"] || { count: 0, balance: 0 } },
+        ];
+        return `
+          <div style="display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;margin-bottom:12px">
+            ${cards
+              .map(
+                (cd) => `
+              <div class="kpi-card ${cd.cls} tfl-filter-card" data-tflq="${cd.q}" style="${state.tflSubFilter === cd.q ? "outline:2px solid #4f46e5;" : ""}">
+                <div class="kpi-label" style="font-size:10.5px">${escapeHtml(cd.label)}</div>
+                <div class="kpi-value num" style="font-size:20px">${cd.info.count} claims</div>
+                <div class="kpi-sub">${fmtCompactCurrency(cd.info.balance)}</div>
+              </div>`
+              )
+              .join("")}
+          </div>
+          ${state.tflSubFilter ? `<div style="margin-bottom:10px"><button class="btn btn-sm btn-outline" id="clear-tfl-sub">Showing filtered TFL group &bull; Show All TFL</button></div>` : ""}
+        `;
+      })()
+    : "";
 
   const bulkBar =
     queueType === "no_touch" && canEdit
@@ -850,6 +893,7 @@ async function renderClaimsQueue(root, queueType, heading) {
           <div class="card-subtitle">Showing ${claims.length} of ${data.total} claims (${fmtCurrency(totalBal)} displayed) — ordered by AI priority &amp; risk</div>
         </div>
       </div>
+      ${tflCards}
       ${bulkBar}
       <div class="table-wrap" style="margin-top:10px">
         <table>
@@ -874,11 +918,11 @@ async function renderClaimsQueue(root, queueType, heading) {
                 <td class="num"><strong>${fmtCurrency(c.claim_balance)}</strong></td>
                 <td>${
                   c.exceeding_tfl
-                    ? `<span class="badge badge-danger">Exceeded (${Math.abs(c.tfl_days_remaining)}d)</span>`
+                    ? `<span class="badge badge-danger">${escapeHtml(c.tfl_status || "TFL Exceeded")} (${Math.abs(c.tfl_days_remaining)}d)</span>`
                     : c.nearing_tfl
-                    ? `<span class="badge badge-warn">${c.tfl_days_remaining}d left</span>`
-                    : `<span class="badge badge-neutral">${c.tfl_days_remaining}d</span>`
-                }</td>
+                    ? `<span class="badge badge-warn">${escapeHtml(c.tfl_status || "Nearing TFL")} (${c.tfl_days_remaining}d left)</span>`
+                    : `<span class="badge badge-neutral">${c.tfl_days_remaining}d left</span>`
+                }<div style="font-size:10.5px;color:#64748b">Limit: ${c.tfl_limit || 180}d</div></td>
                 <td>
                   <select class="inline-select clm-edit" data-cid="${escapeHtml(c.claim_id)}" data-field="worked_by" ${!canEdit ? "disabled" : ""}>
                     <option value="">Unassigned</option>
@@ -913,6 +957,17 @@ async function renderClaimsQueue(root, queueType, heading) {
       </div>
     </div>
   `;
+
+  root.querySelectorAll(".tfl-filter-card").forEach((card) => {
+    card.addEventListener("click", () => {
+      state.tflSubFilter = state.tflSubFilter === card.dataset.tflq ? "" : card.dataset.tflq;
+      renderClaimsQueue(root, queueType, heading);
+    });
+  });
+  document.getElementById("clear-tfl-sub")?.addEventListener("click", () => {
+    state.tflSubFilter = "";
+    renderClaimsQueue(root, queueType, heading);
+  });
 
   root.querySelectorAll(".clm-edit").forEach((sel) => {
     sel.addEventListener("change", async () => {
@@ -1247,7 +1302,7 @@ async function renderAgingUpload(root) {
             <input type="file" id="aging-file-input" accept=".csv,.tsv,.xlsx" class="hidden" />
             <div style="font-size:28px;margin-bottom:6px">&#8679;</div>
             <strong>Click to select or drag &amp; drop Weekly Aging Report (.csv, .tsv, .xlsx)</strong>
-            <div style="font-size:12px;color:#64748b;margin-top:4px">Supports Claim ID, Client / Client Code, Payer, Location, DOS, Claim Balance, Aging Days, Aging Bucket, Action Code, Status Code, Nearing TFL, Exceeding TFL</div>
+            <div style="font-size:12px;color:#64748b;margin-top:4px">Supports Claim ID, Client / Client Code, Payer, Location, DOS, Claim Balance, Aging Days, Aging Bucket, Action Code, Status Code, TFL Limit (auto-calculates Nearing TFL &le;15d &amp; TFL Exceeded)</div>
           </div>
           <div id="upload-result-box" style="margin-top:12px"></div>
         `
@@ -1261,7 +1316,7 @@ async function renderAgingUpload(root) {
           ${[
             "Claim ID", "Client / Client Code", "Payer", "Location", "DOS",
             "Claim Balance", "Aging Days", "Aging Bucket",
-            "Action Code", "Status Code", "Nearing TFL", "Exceeding TFL",
+            "Action Code", "Status Code", "TFL Limit (Auto Nearing/Exceeded)",
           ]
             .map((col) => `<span class="badge badge-info">&#10003; ${col}</span>`)
             .join("")}
@@ -1352,10 +1407,11 @@ async function renderAgingUpload(root) {
 
   document.getElementById("dl-sample-csv")?.addEventListener("click", () => {
     const csv = [
-      "Claim ID,Client Code,Payer,Location,DOS,Claim Balance,Aging Days,Aging Bucket,Action Code,Status Code,Nearing TFL,Exceeding TFL",
-      "CLM-UPL-9001,CLT-001,UnitedHealthcare,Main Campus Clinic,2026-07-15,14200,146,121-180,AUTH_RETRO,CO-197 Pre-Auth,Yes,No",
-      "CLM-UPL-9002,CLT-001,Aetna,North Surgical Pavilion,2026-05-10,7450,212,180+,ESC_PAYER,CO-50 Med Necessity,No,Yes",
-      "CLM-UPL-9003,CLT-002,BlueCross BlueShield,Downtown Outpatient,2026-08-22,3100,108,91-120,REBILL,CO-16 Missing Info,No,No",
+      "Claim ID,Client Code,Payer,Location,DOS,Claim Balance,Aging Days,Aging Bucket,Action Code,Status Code,TFL Limit",
+      "CLM-UPL-9001,CLT-001,UnitedHealthcare,Main Campus Clinic,01/01/2026,14200,343,180+,ESC_PAYER,Yet to address,180",
+      "CLM-UPL-9002,CLT-001,Aetna,North Surgical Pavilion,01/01/2026,7450,343,180+,APPEAL_L1,CO-50 Med Necessity,180",
+      "CLM-UPL-9003,CLT-002,BlueCross BlueShield,Downtown Outpatient,09/25/2026,3100,76,61-90,PAYER_CALL,Yet to address,90",
+      "CLM-UPL-9004,CLT-003,Cigna,Westside Imaging Center,09/20/2026,21800,81,61-90,APPEAL_L1,CO-50 Med Necessity,90",
     ].join("\n");
     const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
     const url = URL.createObjectURL(blob);

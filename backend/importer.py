@@ -12,9 +12,7 @@ from datetime import date, datetime, timedelta
 from typing import Any, Dict, List, Optional, Tuple
 
 from backend.db import (
-    ACTION_CODES,
     AGING_BUCKETS,
-    STATUS_CODES,
     bucket_from_days,
     classify_tfl,
     is_yet_to_address,
@@ -339,8 +337,6 @@ def _validate_and_prepare_rows(
         clients_by_name[row["client_name"].strip().lower()] = (int(row["id"]), row["client_code"])
         clients_by_code[row["client_code"].strip().lower()] = (int(row["id"]), row["client_code"])
 
-    status_lookup = {s.strip().lower(): s for s in STATUS_CODES}
-    action_lookup = {a.strip().lower(): a for a in ACTION_CODES}
     bucket_lookup = {b.strip().lower(): b for b in AGING_BUCKETS}
 
     seen_claim_ids: Dict[str, int] = {}
@@ -480,25 +476,22 @@ def _validate_and_prepare_rows(
                     f"Row {idx} [Aging Bucket]: '{bucket_raw}' does not match Aging Days {aging_days} (expected '{expected_bucket}')."
                 )
 
-        # 10. Action Code
-        act_raw = norm.get("action_code", "")
-        action_code = action_lookup.get(act_raw.lower(), "")
-        if not act_raw:
-            row_errs.append(f"Row {idx} [Action Code]: Value is required.")
-        elif not action_code:
-            row_errs.append(
-                f"Row {idx} [Action Code]: Invalid value '{act_raw}'. Allowed: {', '.join(ACTION_CODES)}."
-            )
+        # 10. Action Code (client-specific; accepted as inputted)
+        act_raw = norm.get("action_code", "").strip()
+        if len(act_raw) > 80:
+            row_errs.append(f"Row {idx} [Action Code]: Value exceeds 80 characters.")
+        action_code = act_raw
 
-        # 11. Status Code
-        stat_raw = norm.get("status_code", "")
-        status_code = status_lookup.get(stat_raw.lower(), "")
+        # 11. Status Code (client-specific; accepted as inputted, only "Yet to address" triggers unworked logic)
+        stat_raw = norm.get("status_code", "").strip()
         if not stat_raw:
             row_errs.append(f"Row {idx} [Status Code]: Value is required.")
-        elif not status_code:
-            row_errs.append(
-                f"Row {idx} [Status Code]: Invalid value '{stat_raw}'. Allowed: {', '.join(STATUS_CODES)}."
-            )
+            status_code = ""
+        elif len(stat_raw) > 80:
+            row_errs.append(f"Row {idx} [Status Code]: Value exceeds 80 characters.")
+            status_code = ""
+        else:
+            status_code = "Yet to address" if is_yet_to_address(stat_raw) else stat_raw
 
         # 12. TFL Limit
         tfl_raw = norm.get("tfl_limit", "")

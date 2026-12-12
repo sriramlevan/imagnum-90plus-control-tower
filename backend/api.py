@@ -686,6 +686,20 @@ def handle_api_request(
                 if mr[1]:
                     tl_set.add(mr[1])
             team_leaders = sorted(tl_set) if tl_set else sorted(set(active_users))
+            claim_statuses = [
+                r[0]
+                for r in conn.execute("SELECT DISTINCT status_code FROM claims WHERE status_code != '' ORDER BY status_code").fetchall()
+            ]
+            claim_actions = [
+                r[0]
+                for r in conn.execute("SELECT DISTINCT action_code FROM claims WHERE action_code != '' ORDER BY action_code").fetchall()
+            ]
+            if get_app_env() == "live":
+                status_options = sorted({"Yet to address"} | set(claim_statuses))
+                action_options = sorted(set(claim_actions))
+            else:
+                status_options = sorted(set(STATUS_CODES) | set(claim_statuses))
+                action_options = sorted(set(ACTION_CODES) | set(claim_actions))
             st, ct, bd = _json_resp(
                 200,
                 {
@@ -696,8 +710,8 @@ def handle_api_request(
                     "worked_by_options": worked_by_options,
                     "team_leaders": team_leaders,
                     "priorities": ["Critical", "High", "Medium", "Low"],
-                    "status_codes": STATUS_CODES,
-                    "action_codes": ACTION_CODES,
+                    "status_codes": status_options,
+                    "action_codes": action_options,
                     "aging_buckets": AGING_BUCKETS,
                     "inventory_statuses": INVENTORY_STATUSES,
                     "tfl_statuses": [

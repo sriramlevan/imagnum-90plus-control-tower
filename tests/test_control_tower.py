@@ -781,6 +781,50 @@ class ControlTowerTests(unittest.TestCase):
         self.assertIn("resolveRestoredView", app_js)
         self.assertIn("ct_view", app_js)
 
+    def test_delete_single_and_bulk_claims(self) -> None:
+        st, _, bd = self._call("GET", "/api/claims?page_size=5")
+        self.assertEqual(st, 200)
+        claims = json.loads(bd)["claims"]
+        self.assertGreaterEqual(len(claims), 3)
+        c1, c2, c3 = claims[0]["claim_id"], claims[1]["claim_id"], claims[2]["claim_id"]
+
+        # Read-only Leadership role cannot delete claims
+        st, _, _ = self._call("DELETE", f"/api/claims/{c1}", role="Leadership")
+        self.assertEqual(st, 403)
+        st, _, _ = self._call("POST", "/api/claims/bulk-delete", {"claim_ids": [c2, c3]}, role="Leadership")
+        self.assertEqual(st, 403)
+
+        # Route c1 to a finding first, then delete it and confirm clean removal + 404 on retry
+        st, _, _ = self._call(
+            "POST",
+            "/api/findings/from-claims",
+            {"claim_ids": [c1], "team_leader": "Derek Vance", "title": "Cleanup Test"},
+        )
+        self.assertEqual(st, 201)
+
+        st, _, bd = self._call("DELETE", f"/api/claims/{c1}")
+        self.assertEqual(st, 200)
+        self.assertEqual(json.loads(bd)["deleted_count"], 1)
+
+        st, _, _ = self._call("DELETE", f"/api/claims/{c1}")
+        self.assertEqual(st, 404)
+
+        # Bulk delete c2 and c3
+        st, _, bd = self._call("POST", "/api/claims/bulk-delete", {"claim_ids": [c2, c3]})
+        self.assertEqual(st, 200)
+        self.assertEqual(json.loads(bd)["deleted_count"], 2)
+
+        st, _, bd = self._call("GET", "/api/claims?page_size=200")
+        remaining_ids = {c["claim_id"] for c in json.loads(bd)["claims"]}
+        self.assertNotIn(c1, remaining_ids)
+        self.assertNotIn(c2, remaining_ids)
+        self.assertNotIn(c3, remaining_ids)
+
+        app_js = (Path(__file__).resolve().parents[1] / "static" / "js" / "app.js").read_text(encoding="utf-8")
+        self.assertIn("confirmAndDeleteClaims", app_js)
+        self.assertIn("delete-selected-claims-btn", app_js)
+        self.assertIn("act-del-claim", app_js)
+
 
 if __name__ == "__main__":
     unittest.main()

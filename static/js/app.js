@@ -56,16 +56,22 @@ const FILTER_SELECT_IDS = [
 async function init() {
   bindShellEvents();
   bindLoginEvents();
-  await loadAuthConfig();
+  const cfgPromise = loadAuthConfig();
   if (state.token) {
     try {
       await enterAuthenticatedApp();
+      await cfgPromise;
       return;
     } catch {
       state.token = "";
-      sessionStorage.removeItem("ct_token");
+      state.currentView = "dashboard";
+      try {
+        sessionStorage.removeItem("ct_token");
+        sessionStorage.removeItem("ct_view");
+      } catch {}
     }
   }
+  await cfgPromise;
   showLoginScreen();
 }
 
@@ -97,8 +103,20 @@ async function loadAuthConfig() {
 }
 
 function showLoginScreen() {
+  document.documentElement.classList.remove("auth-booting");
   document.getElementById("login-screen").classList.remove("hidden");
   document.getElementById("app-shell").classList.add("hidden");
+}
+
+function resolveRestoredView() {
+  let saved = "";
+  try {
+    saved = sessionStorage.getItem("ct_view") || "";
+  } catch {}
+  if (!saved || !VIEW_META[saved]) return "dashboard";
+  if (saved === "users" && !hasPerm("manage_users")) return "dashboard";
+  if (saved === "audit" && !hasPerm("view_audit")) return "dashboard";
+  return saved;
 }
 
 async function enterAuthenticatedApp() {
@@ -106,8 +124,11 @@ async function enterAuthenticatedApp() {
   state.compareClientId = null;
   state.lastUploadSummary = null;
   await loadSession();
+  state.currentView = resolveRestoredView();
+  syncViewChrome(state.currentView);
   document.getElementById("login-screen").classList.add("hidden");
   document.getElementById("app-shell").classList.remove("hidden");
+  document.documentElement.classList.remove("auth-booting");
   await loadFilterOptions();
   await renderCurrentView();
 }
@@ -168,7 +189,11 @@ function bindShellEvents() {
   document.getElementById("logout-btn").addEventListener("click", async () => {
     await apiFetch("/api/auth/logout", { method: "POST" }).catch(() => {});
     state.token = "";
-    sessionStorage.removeItem("ct_token");
+    state.currentView = "dashboard";
+    try {
+      sessionStorage.removeItem("ct_token");
+      sessionStorage.removeItem("ct_view");
+    } catch {}
     showLoginScreen();
     showToast("Signed out", "info");
   });
@@ -301,8 +326,7 @@ async function loadFilterOptions() {
   });
 }
 
-function switchView(view) {
-  state.currentView = view;
+function syncViewChrome(view) {
   document.querySelectorAll(".nav-item").forEach((el) => {
     el.classList.toggle("active", el.dataset.view === view);
   });
@@ -311,6 +335,14 @@ function switchView(view) {
   document.getElementById("page-subtitle").textContent = sub;
   const showFilterBar = ["dashboard", "priority_queue", "top_payers", "high_dollar", "no_touch", "nearing_tfl"].includes(view);
   document.getElementById("global-filter-bar").classList.toggle("hidden", !showFilterBar);
+}
+
+function switchView(view) {
+  state.currentView = view;
+  try {
+    sessionStorage.setItem("ct_view", view);
+  } catch {}
+  syncViewChrome(view);
   renderCurrentView();
 }
 

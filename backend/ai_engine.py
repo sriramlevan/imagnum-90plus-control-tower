@@ -428,6 +428,89 @@ def draft_ai_escalation_email(
     return {"subject": subject, "body": body, "level": "Level 3 - Executive" if exceeding_tfl else "Level 2 - Payer JOC"}
 
 
+def draft_ai_finding_email(
+    findings: List[Dict[str, Any]],
+    reminder_stage: str = "initial",
+    triggered_date: str = "",
+) -> Dict[str, str]:
+    """Generate copy-paste ready AI email subject & body for one or more Findings across weekly reminder stages."""
+    stage = (reminder_stage or "initial").strip().lower()
+    stage_meta = {
+        "initial": ("ACTION REQUIRED", "Initial Audit Notification", "Kindly review the finding(s) below and initiate corrective follow-up with target resolution ETA."),
+        "1st": ("1ST WEEKLY REMINDER", "1st Reminder (Week 1 / 7+ Days)", "This is the 1st weekly reminder (7+ days since initial outreach). Please provide claim status and remediation update."),
+        "2nd": ("2ND WEEKLY REMINDER", "2nd Reminder (Week 2 / 14+ Days)", "This is the 2nd weekly reminder (14+ days elapsed). Immediate Team Leader follow-up is required to avoid SLA breach."),
+        "3rd": ("3RD WEEKLY REMINDER", "3rd Reminder (Week 3 / 21+ Days)", "This is the 3rd weekly reminder (21+ days elapsed). Final pre-escalation notice prior to Leadership review."),
+        "gt3rd": ("OVERDUE ESCALATION (>3RD REMINDER)", ">3rd Reminder (Week 4+ / >21 Days)", "This item has exceeded 3 weekly reminders. Urgent executive escalation and same-day recovery plan are required."),
+    }
+    prefix, stage_label, opening_line = stage_meta.get(stage, stage_meta["initial"])
+
+    codes = [f.get("finding_code", "") for f in findings if f.get("finding_code")]
+    clients = sorted({f.get("client_name", "") for f in findings if f.get("client_name")})
+    leaders = sorted({(f.get("team_leader") or f.get("owner") or "Team Leader").strip() for f in findings})
+    total_impact = sum(float(f.get("ar_impact") or 0.0) for f in findings)
+    total_claims = sum(len(f.get("linked_claims") or []) for f in findings)
+
+    client_str = clients[0] if len(clients) == 1 else f"{len(clients)} Clients"
+    code_str = ", ".join(codes[:4]) + (f" (+{len(codes) - 4} more)" if len(codes) > 4 else "")
+    title_hint = findings[0].get("title", "RCM Audit Finding") if len(findings) == 1 else f"{len(findings)} Audit Findings"
+    subject = f"[{prefix}] {client_str} | {code_str}: {title_hint} (${total_impact:,.2f} AR Impact)"
+
+    lines = [
+        f"Hi {', '.join(leaders)},",
+        "",
+        opening_line,
+        "",
+        f"Summary ({stage_label}):",
+        f"- Findings Included: {code_str}",
+        f"- Client(s): {', '.join(clients) if clients else 'Enterprise Portfolio'}",
+        f"- Assigned Team Leader(s): {', '.join(leaders)}",
+        f"- Total AR Impact: ${total_impact:,.2f} ({total_claims} linked claim(s))",
+    ]
+    if triggered_date:
+        lines.append(f"- Initial Email Date: {triggered_date}")
+    lines.append("")
+
+    for f in findings:
+        f_claims = f.get("linked_claims") or []
+        lines.append(
+            f"=== {f.get('finding_code')} | {f.get('title')} [{f.get('severity', 'High')} | ${float(f.get('ar_impact') or 0):,.2f}] ==="
+        )
+        lines.append(
+            f"Client: {f.get('client_name', '')} | Category: {f.get('category', '')} | Team Leader: {f.get('team_leader') or f.get('owner') or ''}"
+        )
+        if f.get("description"):
+            lines.append(f"Notes: {f['description']}")
+        if f_claims:
+            lines.append("Claim Breakdown:")
+            for c in f_claims[:25]:
+                lines.append(
+                    f"  - Visit/Claim #: {c.get('claim_id')} | MRN: {c.get('mrn_chart') or 'N/A'} | "
+                    f"Payer: {c.get('payer')} | DOS: {c.get('dos')} | Age: {c.get('aging_days')}d ({c.get('aging_bucket')}) | "
+                    f"Bal: ${float(c.get('claim_balance') or 0):,.2f} | Status: {c.get('status_code')} | TFL: {c.get('tfl_status', 'Within TFL')}"
+                )
+            if len(f_claims) > 25:
+                lines.append(f"  ... and {len(f_claims) - 25} additional linked claims.")
+        elif f.get("claim_id"):
+            lines.append(f"Claim Reference(s): {f['claim_id']}")
+        lines.append("")
+
+    lines.extend([
+        "Requested Action:",
+        "1. Review the root cause and linked claims above.",
+        "2. Confirm corrective action (Rebill / Appeal / Retro-Auth / Payer Follow-up) and target closure date.",
+        "3. Reply with updated status so this Finding can be marked Completed in the Control Tower.",
+        "",
+        "Regards,",
+        "iMagnum 90+ AR Control Tower Operations",
+    ])
+    return {
+        "subject": subject,
+        "body": "\n".join(lines),
+        "stage": stage,
+        "stage_label": stage_label,
+    }
+
+
 def answer_ai_query(conn: sqlite3.Connection, question: str, filters: Dict[str, Any]) -> Dict[str, Any]:
     """Answer user's natural-language Control Tower question grounded in live SQLite data."""
     q = (question or "").strip().lower()

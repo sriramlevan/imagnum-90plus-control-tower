@@ -382,13 +382,37 @@ def _init_postgres_schema(conn: Any) -> None:
             severity TEXT NOT NULL,
             ar_impact DOUBLE PRECISION NOT NULL DEFAULT 0,
             owner TEXT NOT NULL,
+            team_leader TEXT NOT NULL DEFAULT '',
             status TEXT NOT NULL DEFAULT 'Open',
             description TEXT DEFAULT '',
+            email_subject TEXT NOT NULL DEFAULT '',
+            email_body TEXT NOT NULL DEFAULT '',
+            email_triggered_date TEXT NOT NULL DEFAULT '',
+            reminder_count INTEGER NOT NULL DEFAULT 0,
+            last_reminder_date TEXT NOT NULL DEFAULT '',
+            completed_at TEXT NOT NULL DEFAULT '',
+            completed_by TEXT NOT NULL DEFAULT '',
             ai_generated SMALLINT NOT NULL DEFAULT 0,
             created_by TEXT NOT NULL,
             created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
             updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
         )""",
+        "ALTER TABLE findings ADD COLUMN IF NOT EXISTS team_leader TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE findings ADD COLUMN IF NOT EXISTS email_subject TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE findings ADD COLUMN IF NOT EXISTS email_body TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE findings ADD COLUMN IF NOT EXISTS email_triggered_date TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE findings ADD COLUMN IF NOT EXISTS reminder_count INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE findings ADD COLUMN IF NOT EXISTS last_reminder_date TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE findings ADD COLUMN IF NOT EXISTS completed_at TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE findings ADD COLUMN IF NOT EXISTS completed_by TEXT NOT NULL DEFAULT ''",
+        """CREATE TABLE IF NOT EXISTS finding_claims (
+            id SERIAL PRIMARY KEY,
+            finding_id INTEGER NOT NULL REFERENCES findings(id) ON DELETE CASCADE,
+            claim_id TEXT NOT NULL,
+            added_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE(finding_id, claim_id)
+        )""",
+        "CREATE INDEX IF NOT EXISTS idx_finding_claims_cid ON finding_claims(claim_id)",
         """CREATE TABLE IF NOT EXISTS rcas (
             id SERIAL PRIMARY KEY,
             rca_code TEXT NOT NULL UNIQUE,
@@ -588,13 +612,30 @@ def init_schema(conn: Any) -> None:
             severity TEXT NOT NULL,
             ar_impact REAL NOT NULL DEFAULT 0,
             owner TEXT NOT NULL,
+            team_leader TEXT NOT NULL DEFAULT '',
             status TEXT NOT NULL DEFAULT 'Open',
             description TEXT DEFAULT '',
+            email_subject TEXT NOT NULL DEFAULT '',
+            email_body TEXT NOT NULL DEFAULT '',
+            email_triggered_date TEXT NOT NULL DEFAULT '',
+            reminder_count INTEGER NOT NULL DEFAULT 0,
+            last_reminder_date TEXT NOT NULL DEFAULT '',
+            completed_at TEXT NOT NULL DEFAULT '',
+            completed_by TEXT NOT NULL DEFAULT '',
             ai_generated INTEGER NOT NULL DEFAULT 0,
             created_by TEXT NOT NULL,
             created_at TEXT NOT NULL DEFAULT (datetime('now')),
             updated_at TEXT NOT NULL DEFAULT (datetime('now'))
         );
+
+        CREATE TABLE IF NOT EXISTS finding_claims (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            finding_id INTEGER NOT NULL REFERENCES findings(id) ON DELETE CASCADE,
+            claim_id TEXT NOT NULL,
+            added_at TEXT NOT NULL DEFAULT (datetime('now')),
+            UNIQUE(finding_id, claim_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_finding_claims_cid ON finding_claims(claim_id);
 
         CREATE TABLE IF NOT EXISTS rcas (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -704,6 +745,19 @@ def init_schema(conn: Any) -> None:
     s_cols = {r[1] for r in conn.execute("PRAGMA table_info(upload_claim_snapshots)").fetchall()}
     if "mrn_chart" not in s_cols:
         conn.execute("ALTER TABLE upload_claim_snapshots ADD COLUMN mrn_chart TEXT NOT NULL DEFAULT ''")
+    f_cols = {r[1] for r in conn.execute("PRAGMA table_info(findings)").fetchall()}
+    for col_name, col_def in (
+        ("team_leader", "TEXT NOT NULL DEFAULT ''"),
+        ("email_subject", "TEXT NOT NULL DEFAULT ''"),
+        ("email_body", "TEXT NOT NULL DEFAULT ''"),
+        ("email_triggered_date", "TEXT NOT NULL DEFAULT ''"),
+        ("reminder_count", "INTEGER NOT NULL DEFAULT 0"),
+        ("last_reminder_date", "TEXT NOT NULL DEFAULT ''"),
+        ("completed_at", "TEXT NOT NULL DEFAULT ''"),
+        ("completed_by", "TEXT NOT NULL DEFAULT ''"),
+    ):
+        if col_name not in f_cols:
+            conn.execute(f"ALTER TABLE findings ADD COLUMN {col_name} {col_def}")
 
 
 def log_audit(
@@ -1093,30 +1147,45 @@ def seed_database(conn: sqlite3.Connection) -> None:
         ("BCBS Retro-Auth Window Missed on Urgent Outpatient Procedures", "Timely Filing", "High", 59300.0, "Open"),
     ]
     finding_ids = []
+    team_leads = ["Maya Patel", "Derek Vance", "Carlos Mendez", "Hannah Brooks", "Vikram Rao"]
     for i, (title, cat, sev, impact, status) in enumerate(finding_templates, start=1):
         cid = client_ids[(i * 3 - 3) % 15]
         sample_claim = conn.execute(
             "SELECT claim_id FROM claims WHERE client_id=? AND aging_days > 90 LIMIT 1", (cid,)
         ).fetchone()
         clm_ref = sample_claim[0] if sample_claim else ""
-        owner = collectors[i % len(collectors)]
+        owner = team_leads[i % len(team_leads)]
+        trig_date = ""
+        rem_cnt = 0
+        if status in ("Open", "In Progress", "Escalated") and i <= 5:
+            trig_offsets = {1: 8, 2: 15, 3: 22, 4: 30, 5: 3}
+            trig_date = (today - timedelta(days=trig_offsets[i])).isoformat()
+            rem_cnt = max(0, i - 1) if i <= 4 else 0
         f_code = f"FND-2026-{i:03d}"
         cur = conn.execute(
             """
             INSERT INTO findings (
                 finding_code, client_id, claim_id, title, category, severity,
-                ar_impact, owner, status, description, ai_generated, created_by
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ar_impact, owner, team_leader, status, description,
+                email_triggered_date, reminder_count, ai_generated, created_by
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             RETURNING id
             """,
             (
-                f_code, cid, clm_ref, title, cat, sev, impact, owner, status,
+                f_code, cid, clm_ref, title, cat, sev, impact, owner, owner, status,
                 f"Identified during Control Tower 90+ AR audit affecting ${impact:,.0f} across aged inventory.",
+                trig_date, rem_cnt,
                 1 if i % 3 == 0 else 0,
                 "Maya Patel",
             ),
         )
-        finding_ids.append(cur.fetchone()[0])
+        fid = cur.fetchone()[0]
+        finding_ids.append(fid)
+        if clm_ref:
+            conn.execute(
+                "INSERT INTO finding_claims (finding_id, claim_id) VALUES (?, ?) ON CONFLICT (finding_id, claim_id) DO NOTHING",
+                (fid, clm_ref),
+            )
 
     # 5. Seed RCAs (10 structured Root Cause Analyses)
     rca_data = [
@@ -1359,11 +1428,12 @@ def build_claim_where(filters: Dict[str, Any], include_resolved: bool = False) -
         clauses.append("c.action_code = ?")
         params.append(filters["action_code"])
     if filters.get("aging_bucket"):
-        if filters["aging_bucket"] == "90+":
+        b_val = filters["aging_bucket"].strip()
+        if b_val in ("90+", "90"):
             clauses.append("c.aging_days > 90")
         else:
             clauses.append("c.aging_bucket = ?")
-            params.append(filters["aging_bucket"])
+            params.append(b_val)
     if filters.get("inventory_status"):
         clauses.append("c.inventory_status = ?")
         params.append(filters["inventory_status"])
@@ -1394,6 +1464,11 @@ def build_claim_where(filters: Dict[str, Any], include_resolved: bool = False) -
     if filters.get("tfl_status"):
         clauses.append("c.tfl_status = ?")
         params.append(filters["tfl_status"])
+
+    if filters.get("hide_moved_findings") in ("1", "true", "yes"):
+        clauses.append(
+            "NOT EXISTS (SELECT 1 FROM finding_claims fc JOIN findings fn ON fn.id = fc.finding_id WHERE fc.claim_id = c.claim_id AND fn.status NOT IN ('Completed', 'Resolved'))"
+        )
 
     if filters.get("search"):
         q = f"%{filters['search'].strip().lower()}%"

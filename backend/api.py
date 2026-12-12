@@ -5,7 +5,7 @@ from __future__ import annotations
 import base64
 import json
 import sqlite3
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, urlparse
@@ -13,6 +13,7 @@ from urllib.parse import parse_qs, urlparse
 from backend.ai_engine import (
     answer_ai_query,
     draft_ai_escalation_email,
+    draft_ai_finding_email,
     generate_ai_recommendations,
     score_claim,
 )
@@ -66,6 +67,7 @@ FILTER_KEYS = (
     "aging_bucket",
     "inventory_status",
     "tfl_status",
+    "hide_moved_findings",
     "queue",
     "search",
 )
@@ -251,6 +253,186 @@ def compute_kpis_and_breakdowns(conn: sqlite3.Connection, filters: Dict[str, Any
         "collector_breakdown": collector_list,
         "monthly_trends": trends,
     }
+
+
+def _compute_top_payers(conn: sqlite3.Connection, filters: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], float]:
+    """Compute top 10 insurance payers ranked by total Claim Balance for the filtered bucket/scope."""
+    clean_filters = {k: v for k, v in filters.items() if k not in ("queue", "payer")}
+    where_sql, params = build_claim_where(clean_filters)
+    bucket_tot = float(
+        conn.execute(
+            f"SELECT COALESCE(SUM(c.claim_balance), 0) FROM claims c JOIN clients cl ON c.client_id = cl.id WHERE {where_sql}",
+            params,
+        ).fetchone()[0]
+        or 0.0
+    )
+    rows = conn.execute(
+        f"""
+        SELECT
+            c.payer,
+            COUNT(*) AS claim_count,
+            COALESCE(SUM(c.claim_balance), 0) AS total_balance,
+            COALESCE(SUM(CASE WHEN LOWER(TRIM(c.status_code)) = 'yet to address' THEN 1 ELSE 0 END), 0) AS yet_to_address_count,
+            COALESCE(SUM(CASE WHEN c.nearing_tfl = 1 OR c.exceeding_tfl = 1 THEN 1 ELSE 0 END), 0) AS tfl_risk_count,
+            COALESCE(AVG(c.aging_days), 0) AS avg_aging_days
+        FROM claims c
+        JOIN clients cl ON c.client_id = cl.id
+        WHERE {where_sql}
+        GROUP BY c.payer
+        ORDER BY total_balance DESC, claim_count DESC
+        LIMIT 10
+        """,
+        params,
+    ).fetchall()
+    out: List[Dict[str, Any]] = []
+    for idx, r in enumerate(rows, start=1):
+        bal = round(float(r["total_balance"] or 0.0), 2)
+        out.append(
+            {
+                "rank": idx,
+                "payer": r["payer"],
+                "claim_count": int(r["claim_count"] or 0),
+                "total_balance": bal,
+                "share_pct": round((bal / bucket_tot * 100.0), 1) if bucket_tot > 0 else 0.0,
+                "yet_to_address_count": int(r["yet_to_address_count"] or 0),
+                "tfl_risk_count": int(r["tfl_risk_count"] or 0),
+                "avg_aging_days": round(float(r["avg_aging_days"] or 0.0), 1),
+            }
+        )
+    return out, round(bucket_tot, 2)
+
+
+def _attach_finding_flags(conn: sqlite3.Connection, claims_list: List[Dict[str, Any]]) -> None:
+    """Annotate workqueue claim dicts with active Finding codes so routed claims are marked clearly."""
+    if not claims_list:
+        return
+    cids = [c["claim_id"] for c in claims_list if c.get("claim_id")]
+    if not cids:
+        return
+    placeholders = ",".join("?" for _ in cids)
+    map_codes: Dict[str, List[str]] = {}
+    rows = conn.execute(
+        f"""
+        SELECT fc.claim_id, f.finding_code
+        FROM finding_claims fc
+        JOIN findings f ON f.id = fc.finding_id
+        WHERE fc.claim_id IN ({placeholders})
+          AND f.status NOT IN ('Completed', 'Resolved')
+        ORDER BY f.id DESC
+        """,
+        cids,
+    ).fetchall()
+    for r in rows:
+        map_codes.setdefault(r["claim_id"], []).append(r["finding_code"])
+    for c in claims_list:
+        codes = map_codes.get(c["claim_id"], [])
+        c["finding_codes"] = codes
+        c["moved_to_finding"] = len(codes) > 0
+
+
+def _enrich_findings(conn: sqlite3.Connection, raw_rows: List[Any], ref_today: Optional[date] = None) -> List[Dict[str, Any]]:
+    """Attach linked claims and compute 7-day weekly reminder cadence (1st/2nd/3rd/>3rd)."""
+    today_d = ref_today or date.today()
+    findings = [dict(r) for r in raw_rows]
+    if not findings:
+        return findings
+
+    fids = [f["id"] for f in findings]
+    ph = ",".join("?" for _ in fids)
+    fc_rows = conn.execute(
+        f"""
+        SELECT
+            fc.finding_id, fc.claim_id,
+            COALESCE(c.mrn_chart, '') AS mrn_chart,
+            COALESCE(c.payer, '') AS payer,
+            COALESCE(c.dos, '') AS dos,
+            COALESCE(c.aging_days, 0) AS aging_days,
+            COALESCE(c.aging_bucket, '') AS aging_bucket,
+            COALESCE(c.claim_balance, 0) AS claim_balance,
+            COALESCE(c.status_code, '') AS status_code,
+            COALESCE(c.tfl_status, '') AS tfl_status,
+            COALESCE(cl.client_name, '') AS client_name
+        FROM finding_claims fc
+        LEFT JOIN claims c ON c.claim_id = fc.claim_id
+        LEFT JOIN clients cl ON cl.id = c.client_id
+        WHERE fc.finding_id IN ({ph})
+        ORDER BY COALESCE(c.claim_balance, 0) DESC, fc.id ASC
+        """,
+        fids,
+    ).fetchall()
+
+    claims_by_fid: Dict[int, List[Dict[str, Any]]] = {}
+    for cr in fc_rows:
+        claims_by_fid.setdefault(int(cr["finding_id"]), []).append(dict(cr))
+
+    for f in findings:
+        linked = claims_by_fid.get(int(f["id"]), [])
+        f["linked_claims"] = linked
+        f["linked_claim_count"] = len(linked)
+        f["team_leader"] = (f.get("team_leader") or f.get("owner") or "").strip()
+
+        status_val = (f.get("status") or "Open").strip()
+        trig_str = (f.get("email_triggered_date") or "").strip()
+        rem_cnt = int(f.get("reminder_count") or 0)
+
+        if status_val in ("Completed", "Resolved"):
+            f["days_since_email"] = None
+            f["next_reminder_due_date"] = ""
+            f["auto_due_stage"] = "completed"
+            f["reminder_stage_label"] = "Completed"
+            f["is_reminder_due"] = False
+            continue
+
+        if not trig_str:
+            f["days_since_email"] = None
+            f["next_reminder_due_date"] = ""
+            f["auto_due_stage"] = "initial"
+            f["reminder_stage_label"] = "Initial Email Pending"
+            f["is_reminder_due"] = False
+            continue
+
+        try:
+            trig_d = date.fromisoformat(trig_str[:10])
+        except ValueError:
+            trig_d = today_d
+
+        days_since = max(0, (today_d - trig_d).days)
+        next_week_num = rem_cnt + 1
+        next_due_d = trig_d + timedelta(days=7 * next_week_num)
+        f["days_since_email"] = days_since
+        f["next_reminder_due_date"] = next_due_d.isoformat()
+
+        if days_since >= 7 * next_week_num:
+            f["is_reminder_due"] = True
+            if rem_cnt == 0:
+                f["auto_due_stage"] = "1st"
+                f["reminder_stage_label"] = f"Due: 1st Reminder ({days_since}d)"
+            elif rem_cnt == 1:
+                f["auto_due_stage"] = "2nd"
+                f["reminder_stage_label"] = f"Due: 2nd Reminder ({days_since}d)"
+            elif rem_cnt == 2:
+                f["auto_due_stage"] = "3rd"
+                f["reminder_stage_label"] = f"Due: 3rd Reminder ({days_since}d)"
+            else:
+                f["auto_due_stage"] = "gt3rd"
+                f["reminder_stage_label"] = f"Due: >3rd Reminder (#{rem_cnt + 1}, {days_since}d)"
+        else:
+            f["is_reminder_due"] = False
+            days_left = max(1, (next_due_d - today_d).days)
+            if rem_cnt == 0:
+                f["auto_due_stage"] = "1st"
+                f["reminder_stage_label"] = f"Initial Sent (1st Due in {days_left}d)"
+            elif rem_cnt == 1:
+                f["auto_due_stage"] = "2nd"
+                f["reminder_stage_label"] = f"1st Done (2nd Due in {days_left}d)"
+            elif rem_cnt == 2:
+                f["auto_due_stage"] = "3rd"
+                f["reminder_stage_label"] = f"2nd Done (3rd Due in {days_left}d)"
+            else:
+                f["auto_due_stage"] = "gt3rd"
+                f["reminder_stage_label"] = f"{rem_cnt} Reminders Sent (Next in {days_left}d)"
+
+    return findings
 
 
 def _json_resp(status: int, payload: Any) -> Tuple[int, str, bytes]:
@@ -493,6 +675,17 @@ def handle_api_request(
                 for r in conn.execute("SELECT DISTINCT worked_by FROM claims WHERE worked_by != '' ORDER BY worked_by").fetchall()
             ]
             worked_by_options = sorted(set(active_users) | set(claim_workers))
+            tl_rows = conn.execute(
+                "SELECT full_name FROM users WHERE is_active = 1 AND role IN ('Administrator', 'Operations Manager', 'Supervisor') ORDER BY full_name"
+            ).fetchall()
+            mgr_rows = conn.execute("SELECT DISTINCT ops_manager, supervisor FROM clients").fetchall()
+            tl_set = {r[0] for r in tl_rows if r[0]}
+            for mr in mgr_rows:
+                if mr[0]:
+                    tl_set.add(mr[0])
+                if mr[1]:
+                    tl_set.add(mr[1])
+            team_leaders = sorted(tl_set) if tl_set else sorted(set(active_users))
             st, ct, bd = _json_resp(
                 200,
                 {
@@ -501,6 +694,7 @@ def handle_api_request(
                     "locations": locations,
                     "collectors": collectors,
                     "worked_by_options": worked_by_options,
+                    "team_leaders": team_leaders,
                     "priorities": ["Critical", "High", "Medium", "Low"],
                     "status_codes": STATUS_CODES,
                     "action_codes": ACTION_CODES,
@@ -743,9 +937,17 @@ def handle_api_request(
             return st, ct, bd, extra_headers
 
         # 6. Claims Inventory & Priority Workqueue Bucket Counts
+        if method == "GET" and path == "/api/claims/top-payers":
+            filters = extract_filters(query)
+            top_payers, bucket_tot = _compute_top_payers(conn, filters)
+            st, ct, bd = _json_resp(200, {"top_payers": top_payers, "bucket_total_balance": bucket_tot})
+            return st, ct, bd, extra_headers
+
         if method == "GET" and path == "/api/claims/bucket-counts":
             filters = extract_filters(query)
             filters.pop("aging_bucket", None)
+            if filters.get("queue") == "top_payers":
+                filters.pop("queue", None)
             where_sql, params = build_claim_where(filters)
             rows = conn.execute(
                 f"""
@@ -801,6 +1003,15 @@ def handle_api_request(
         if method == "GET" and path == "/api/claims":
             filters = extract_filters(query)
             where_sql, params = build_claim_where(filters)
+            if filters.get("queue") == "top_payers" and not filters.get("payer"):
+                tp_list, _ = _compute_top_payers(conn, filters)
+                tp_names = [p["payer"] for p in tp_list]
+                if tp_names:
+                    ph = ",".join("?" for _ in tp_names)
+                    where_sql = f"{where_sql} AND c.payer IN ({ph})"
+                    params = [*params, *tp_names]
+                else:
+                    where_sql = f"{where_sql} AND 1=0"
             page = max(1, int(query.get("page", ["1"])[0]))
             page_size = min(200, max(10, int(query.get("page_size", ["50"])[0])))
             sort_by = query.get("sort", ["aging_days"])[0]
@@ -837,6 +1048,7 @@ def handle_api_request(
                 d["is_no_touch"] = is_yta
                 d.update(score_claim(d))
                 enriched.append(d)
+            _attach_finding_flags(conn, enriched)
 
             st, ct, bd = _json_resp(
                 200,
@@ -1024,20 +1236,221 @@ def handle_api_request(
             cid = query.get("client_id", [""])[0]
             where = "WHERE f.client_id = ?" if cid else ""
             params = [int(cid)] if cid else []
-            rows = [
-                dict(r)
-                for r in conn.execute(
-                    f"""
-                    SELECT f.*, cl.client_name, cl.client_code
-                    FROM findings f
-                    JOIN clients cl ON f.client_id = cl.id
-                    {where}
-                    ORDER BY f.id DESC
-                    """,
-                    params,
-                ).fetchall()
-            ]
+            raw_rows = conn.execute(
+                f"""
+                SELECT f.*, cl.client_name, cl.client_code
+                FROM findings f
+                JOIN clients cl ON f.client_id = cl.id
+                {where}
+                ORDER BY f.id DESC
+                """,
+                params,
+            ).fetchall()
+            rows = _enrich_findings(conn, raw_rows)
             st, ct, bd = _json_resp(200, {"findings": rows})
+            return st, ct, bd, extra_headers
+
+        if method == "POST" and path == "/api/findings/from-claims":
+            denied = require_perm("manage_findings")
+            if denied:
+                return denied
+            data = parse_json_body()
+            claim_ids = [str(x).strip() for x in (data.get("claim_ids") or []) if str(x).strip()]
+            title = (data.get("title") or "").strip()
+            if not claim_ids or not title:
+                st, ct, bd = _json_resp(400, {"error": "claim_ids and title are required."})
+                return st, ct, bd, extra_headers
+
+            ph = ",".join("?" for _ in claim_ids)
+            claim_rows = conn.execute(
+                f"SELECT id, claim_id, client_id, claim_balance FROM claims WHERE claim_id IN ({ph})",
+                claim_ids,
+            ).fetchall()
+            if not claim_rows:
+                st, ct, bd = _json_resp(404, {"error": "Selected claims were not found."})
+                return st, ct, bd, extra_headers
+
+            target_cid = int(data.get("client_id") or claim_rows[0]["client_id"])
+            total_impact = round(sum(float(r["claim_balance"] or 0.0) for r in claim_rows), 2)
+            team_leader = (data.get("team_leader") or data.get("owner") or actor).strip()
+            next_num = (conn.execute("SELECT COALESCE(MAX(id), 0) FROM findings").fetchone()[0] or 0) + 1
+            f_code = f"FND-2026-{next_num:03d}"
+            claim_summary = ", ".join(r["claim_id"] for r in claim_rows[:5])
+            if len(claim_rows) > 5:
+                claim_summary += f" (+{len(claim_rows) - 5} more)"
+
+            cur = conn.execute(
+                """
+                INSERT INTO findings (
+                    finding_code, client_id, claim_id, title, category, severity,
+                    ar_impact, owner, team_leader, status, description, ai_generated, created_by
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'Open', ?, 0, ?)
+                RETURNING id
+                """,
+                (
+                    f_code,
+                    target_cid,
+                    claim_summary,
+                    title,
+                    data.get("category") or "Inventory Backlog",
+                    data.get("severity") or "High",
+                    total_impact,
+                    team_leader,
+                    team_leader,
+                    (data.get("description") or f"Routed {len(claim_rows)} claims (${total_impact:,.2f}) from Priority Work Queue.").strip(),
+                    actor,
+                ),
+            )
+            fid = cur.fetchone()[0]
+            for r in claim_rows:
+                conn.execute(
+                    "INSERT INTO finding_claims (finding_id, claim_id) VALUES (?, ?) ON CONFLICT (finding_id, claim_id) DO NOTHING",
+                    (fid, r["claim_id"]),
+                )
+            log_audit(
+                conn,
+                actor,
+                role,
+                "Findings",
+                "CLAIMS_MOVED_TO_FINDING",
+                f_code,
+                f"Moved {len(claim_rows)} claim(s) (${total_impact:,.2f}) to Team Leader={team_leader}: {title}",
+            )
+            st, ct, bd = _json_resp(
+                201,
+                {"id": fid, "finding_code": f_code, "claim_count": len(claim_rows), "ar_impact": total_impact, "team_leader": team_leader},
+            )
+            return st, ct, bd, extra_headers
+
+        if method == "POST" and path == "/api/findings/generate-email":
+            denied = require_perm("manage_findings")
+            if denied:
+                return denied
+            data = parse_json_body()
+            fids = [int(x) for x in (data.get("finding_ids") or []) if str(x).isdigit()]
+            if not fids:
+                st, ct, bd = _json_resp(400, {"error": "Select at least one Finding."})
+                return st, ct, bd, extra_headers
+            ph = ",".join("?" for _ in fids)
+            raw_rows = conn.execute(
+                f"SELECT f.*, cl.client_name, cl.client_code FROM findings f JOIN clients cl ON f.client_id = cl.id WHERE f.id IN ({ph}) ORDER BY f.id",
+                fids,
+            ).fetchall()
+            if not raw_rows:
+                st, ct, bd = _json_resp(404, {"error": "Selected findings not found."})
+                return st, ct, bd, extra_headers
+            enriched_f = _enrich_findings(conn, raw_rows)
+
+            req_stage = (data.get("reminder_stage") or "auto").strip().lower()
+            if req_stage == "auto":
+                first_stage = enriched_f[0].get("auto_due_stage") or "initial"
+                req_stage = "initial" if first_stage == "completed" else first_stage
+
+            trig_date = (data.get("triggered_date") or "").strip() or (enriched_f[0].get("email_triggered_date") or "").strip() or date.today().isoformat()
+            draft = draft_ai_finding_email(enriched_f, reminder_stage=req_stage, triggered_date=trig_date)
+            final_subject = (data.get("subject") or draft["subject"]).strip()
+            final_body = (data.get("email_body") or draft["body"]).strip()
+
+            record_trigger = bool(data.get("record_trigger", True))
+            escalation_code = ""
+            if record_trigger:
+                today_iso = date.today().isoformat()
+                stage_rem_map = {"initial": 0, "1st": 1, "2nd": 2, "3rd": 3}
+                for f in enriched_f:
+                    eff_trig = (data.get("triggered_date") or "").strip() or (f.get("email_triggered_date") or "").strip() or today_iso
+                    if req_stage == "gt3rd":
+                        new_rem_cnt = max(4, int(f.get("reminder_count") or 0) + 1)
+                    else:
+                        new_rem_cnt = max(int(f.get("reminder_count") or 0), stage_rem_map.get(req_stage, 0))
+                    conn.execute(
+                        """
+                        UPDATE findings
+                        SET email_subject=?, email_body=?, email_triggered_date=?,
+                            reminder_count=?, last_reminder_date=?, updated_at=CURRENT_TIMESTAMP
+                        WHERE id=?
+                        """,
+                        (
+                            final_subject,
+                            final_body,
+                            eff_trig,
+                            new_rem_cnt,
+                            today_iso if req_stage != "initial" else (f.get("last_reminder_date") or ""),
+                            f["id"],
+                        ),
+                    )
+                codes = ",".join(f["finding_code"] for f in enriched_f)
+
+                # Track every Finding Initial & Weekly Reminder email centrally in Email Escalations
+                next_esc = (conn.execute("SELECT COALESCE(MAX(id), 0) FROM escalations").fetchone()[0] or 0) + 1
+                escalation_code = f"ESC-2026-{next_esc:03d}"
+                payers_list = sorted({c.get("payer") for f in enriched_f for c in (f.get("linked_claims") or []) if c.get("payer")})
+                payer_lbl = (
+                    ", ".join(payers_list[:3]) + (f" (+{len(payers_list) - 3})" if len(payers_list) > 3 else "")
+                    if payers_list
+                    else "Finding Governance"
+                )
+                leaders_lbl = ", ".join(sorted({(f.get("team_leader") or f.get("owner") or actor).strip() for f in enriched_f}))
+                total_risk = round(sum(float(f.get("ar_impact") or 0.0) for f in enriched_f), 2)
+                week_mult = 1 if req_stage == "initial" else (2 if req_stage == "1st" else (3 if req_stage == "2nd" else 4))
+                try:
+                    sla_due = (date.fromisoformat(trig_date[:10]) + timedelta(days=7 * week_mult)).isoformat()
+                except ValueError:
+                    sla_due = (date.today() + timedelta(days=7)).isoformat()
+                conn.execute(
+                    """
+                    INSERT INTO escalations (
+                        escalation_code, client_id, claim_id, payer, recipient_email,
+                        recipient_role, subject, email_body, escalation_level, ar_at_risk, status, sla_due_date, sent_by
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        escalation_code,
+                        enriched_f[0]["client_id"],
+                        codes,
+                        payer_lbl,
+                        leaders_lbl,
+                        "Team Leader",
+                        final_subject,
+                        final_body,
+                        draft["stage_label"],
+                        total_risk,
+                        "Logged (Copy-Paste)",
+                        sla_due,
+                        actor,
+                    ),
+                )
+                log_audit(conn, actor, role, "Findings", "FINDING_EMAIL_GENERATED", codes, f"Stage={draft['stage_label']}; Esc={escalation_code}; TriggerDate={trig_date}")
+
+            st, ct, bd = _json_resp(
+                200,
+                {
+                    **draft,
+                    "subject": final_subject,
+                    "body": final_body,
+                    "triggered_date": trig_date,
+                    "finding_count": len(enriched_f),
+                    "escalation_code": escalation_code,
+                },
+            )
+            return st, ct, bd, extra_headers
+
+        if method == "POST" and path == "/api/findings/complete":
+            denied = require_perm("manage_findings")
+            if denied:
+                return denied
+            data = parse_json_body()
+            fids = [int(x) for x in (data.get("finding_ids") or []) if str(x).isdigit()]
+            if not fids:
+                st, ct, bd = _json_resp(400, {"error": "Select at least one Finding to mark completed."})
+                return st, ct, bd, extra_headers
+            now_str = date.today().isoformat()
+            ph = ",".join("?" for _ in fids)
+            conn.execute(
+                f"UPDATE findings SET status='Completed', completed_at=?, completed_by=?, updated_at=CURRENT_TIMESTAMP WHERE id IN ({ph})",
+                [now_str, actor, *fids],
+            )
+            log_audit(conn, actor, role, "Findings", "FINDING_COMPLETED", f"{len(fids)} finding(s)", f"Marked Completed by {actor}")
+            st, ct, bd = _json_resp(200, {"completed_count": len(fids), "status": "Completed"})
             return st, ct, bd, extra_headers
 
         if method == "POST" and path == "/api/findings":
@@ -1048,32 +1461,42 @@ def handle_api_request(
             if not data.get("title") or not data.get("client_id"):
                 st, ct, bd = _json_resp(400, {"error": "client_id and title are required."})
                 return st, ct, bd, extra_headers
-            cnt = conn.execute("SELECT COUNT(*) FROM findings").fetchone()[0] + 1
-            f_code = f"FND-2026-{cnt:03d}"
-            conn.execute(
+            next_num = (conn.execute("SELECT COALESCE(MAX(id), 0) FROM findings").fetchone()[0] or 0) + 1
+            f_code = f"FND-2026-{next_num:03d}"
+            leader = (data.get("team_leader") or data.get("owner") or actor).strip()
+            clm_ref = (data.get("claim_id") or "").strip()
+            cur = conn.execute(
                 """
                 INSERT INTO findings (
                     finding_code, client_id, claim_id, title, category, severity,
-                    ar_impact, owner, status, description, ai_generated, created_by
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ar_impact, owner, team_leader, status, description, ai_generated, created_by
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                RETURNING id
                 """,
                 (
                     f_code,
                     int(data["client_id"]),
-                    data.get("claim_id") or "",
+                    clm_ref,
                     data["title"].strip(),
                     data.get("category") or "Inventory Backlog",
                     data.get("severity") or "High",
                     float(data.get("ar_impact") or 0),
-                    data.get("owner") or actor,
+                    leader,
+                    leader,
                     data.get("status") or "Open",
                     data.get("description") or "",
                     1 if data.get("ai_generated") else 0,
                     actor,
                 ),
             )
+            fid = cur.fetchone()[0]
+            if clm_ref:
+                conn.execute(
+                    "INSERT INTO finding_claims (finding_id, claim_id) VALUES (?, ?) ON CONFLICT (finding_id, claim_id) DO NOTHING",
+                    (fid, clm_ref),
+                )
             log_audit(conn, actor, role, "Findings", "FINDING_CREATED", f_code, data["title"])
-            st, ct, bd = _json_resp(201, {"finding_code": f_code})
+            st, ct, bd = _json_resp(201, {"id": fid, "finding_code": f_code})
             return st, ct, bd, extra_headers
 
         if method == "PATCH" and path.startswith("/api/findings/"):
@@ -1082,12 +1505,31 @@ def handle_api_request(
                 return denied
             fid = int(path.split("/api/findings/", 1)[1])
             data = parse_json_body()
+            existing = conn.execute("SELECT * FROM findings WHERE id = ?", (fid,)).fetchone()
+            if not existing:
+                st, ct, bd = _json_resp(404, {"error": "Finding not found."})
+                return st, ct, bd, extra_headers
+
+            new_status = data.get("status", existing["status"])
+            new_leader = data.get("team_leader", data.get("owner", existing["team_leader"] or existing["owner"]))
+            new_owner = data.get("owner", new_leader)
+            new_trig = data.get("email_triggered_date", existing["email_triggered_date"])
+            new_rem_cnt = int(data["reminder_count"]) if "reminder_count" in data else int(existing["reminder_count"] or 0)
+            new_last_rem = data.get("last_reminder_date", existing["last_reminder_date"])
+            comp_at = date.today().isoformat() if new_status == "Completed" and existing["status"] != "Completed" else existing["completed_at"]
+            comp_by = actor if new_status == "Completed" and existing["status"] != "Completed" else existing["completed_by"]
+
             conn.execute(
-                "UPDATE findings SET status=COALESCE(?, status), owner=COALESCE(?, owner), updated_at=CURRENT_TIMESTAMP WHERE id=?",
-                (data.get("status"), data.get("owner"), fid),
+                """
+                UPDATE findings
+                SET status=?, owner=?, team_leader=?, email_triggered_date=?, reminder_count=?,
+                    last_reminder_date=?, completed_at=?, completed_by=?, updated_at=CURRENT_TIMESTAMP
+                WHERE id=?
+                """,
+                (new_status, new_owner, new_leader, new_trig, new_rem_cnt, new_last_rem, comp_at, comp_by, fid),
             )
-            log_audit(conn, actor, role, "Findings", "FINDING_UPDATED", f"Finding #{fid}", f"Status={data.get('status')}")
-            st, ct, bd = _json_resp(200, {"id": fid, "status": "updated"})
+            log_audit(conn, actor, role, "Findings", "FINDING_UPDATED", existing["finding_code"], f"Status={new_status}; Leader={new_leader}")
+            st, ct, bd = _json_resp(200, {"id": fid, "status": new_status})
             return st, ct, bd, extra_headers
 
         # 9. RCA Management

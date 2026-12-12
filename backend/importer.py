@@ -9,7 +9,7 @@ import sqlite3
 import xml.etree.ElementTree as ET
 import zipfile
 from datetime import date, datetime, timedelta
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from backend.db import (
     AGING_BUCKETS,
@@ -609,8 +609,14 @@ def import_aging_file(
     actor_role: str,
     default_client_id: Optional[int] = None,
     notes: str = "",
+    progress_cb: Optional[Callable[[int, str, int, int], None]] = None,
 ) -> Dict[str, Any]:
-    """Validate and parse CSV/TSV/XLSX aging report, then atomically upsert claims into database."""
+    """Validate and parse CSV/TSV/XLSX aging report, then atomically batch-upsert claims into database."""
+    def report(pct: int, stage: str, processed: int = 0, total: int = 0) -> None:
+        if progress_cb:
+            progress_cb(pct, stage, processed, total)
+
+    report(28, f"Parsing {file_name}...", 0, 0)
     lower = (file_name or "").lower()
     if lower.endswith(".xlsx"):
         raw_rows = parse_xlsx_bytes(file_bytes)
@@ -620,7 +626,11 @@ def import_aging_file(
     if not raw_rows:
         raise AgingValidationError("Uploaded file contains no data rows. Verify headers and rows.")
 
+    report(42, f"Validating {len(raw_rows)} row(s) & rolling up CPT lines...", 0, len(raw_rows))
     prepared_rows, phi_stripped = _validate_and_prepare_rows(conn, raw_rows, default_client_id)
+
+    total_unique = len(prepared_rows)
+    report(58, f"Preparing {total_unique} unique Visit/Claim # records...", 0, total_unique)
 
     import secrets
     batch_code = f"BATCH-{datetime.now().strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(2).upper()}"
@@ -631,82 +641,96 @@ def import_aging_file(
         ) VALUES (?, ?, ?, ?, ?, 'Processing', ?)
         RETURNING id
         """,
-        (batch_code, file_name, default_client_id, uploaded_by, len(prepared_rows), notes),
+        (batch_code, file_name, default_client_id, uploaded_by, total_unique, notes),
     )
     batch_id = cur.fetchone()[0]
 
-    inserted = 0
-    updated = 0
-    total_ar = 0.0
-    ar_90_plus = 0.0
+    # Single-roundtrip chunked lookup of existing claim_ids so inserted vs updated counts remain exact
+    all_cids = [item["claim_id"] for item in prepared_rows]
+    existing_ids: set[str] = set()
+    for i in range(0, len(all_cids), 500):
+        chunk_ids = all_cids[i : i + 500]
+        ph = ",".join("?" for _ in chunk_ids)
+        for er in conn.execute(f"SELECT claim_id FROM claims WHERE claim_id IN ({ph})", chunk_ids).fetchall():
+            existing_ids.add(er[0])
 
-    for item in prepared_rows:
-        claim_id = item["claim_id"]
-        cid = item["client_id"]
-        mrn_chart = item["mrn_chart"]
-        payer = item["payer"]
-        location = item["location"]
-        dos = item["dos"]
-        cpt_code = item["cpt_code"]
-        claim_balance = item["claim_balance"]
-        billed_amount = claim_balance
-        aging_days = item["aging_days"]
-        aging_bucket = item["aging_bucket"]
-        action_code = item["action_code"]
-        status_code = item["status_code"]
-        inv_status = item["inv_status"]
-        priority = item["priority"]
-        tfl_limit = item["tfl_limit"]
-        nearing_tfl = item["nearing_tfl"]
-        exceeding_tfl = item["exceeding_tfl"]
-        tfl_days = item["tfl_days_remaining"]
-        tfl_status = item["tfl_status"]
+    updated = sum(1 for item in prepared_rows if item["claim_id"] in existing_ids)
+    inserted = total_unique - updated
+    total_ar = sum(float(item["claim_balance"]) for item in prepared_rows)
+    ar_90_plus = sum(float(item["claim_balance"]) for item in prepared_rows if int(item["aging_days"]) > 90)
 
-        existing = conn.execute("SELECT id FROM claims WHERE claim_id = ?", (claim_id,)).fetchone()
-        if existing:
-            conn.execute(
-                """
-                UPDATE claims SET
-                    client_id=?, mrn_chart=?, payer=?, provider='', location=?, dos=?, cpt_code=?, billed_amount=?, claim_balance=?,
-                    aging_days=?, aging_bucket=?, worked_by='', last_touch_date='', priority=?, inventory_status=?,
-                    action_code=?, status_code=?, nearing_tfl=?, exceeding_tfl=?, tfl_limit=?, tfl_days_remaining=?, tfl_status=?,
-                    upload_batch_id=?, updated_at=CURRENT_TIMESTAMP
-                WHERE claim_id=?
-                """,
-                (
-                    cid, mrn_chart, payer, location, dos, cpt_code, billed_amount, claim_balance,
-                    aging_days, aging_bucket, priority, inv_status,
-                    action_code, status_code, nearing_tfl, exceeding_tfl, tfl_limit, tfl_days, tfl_status,
-                    batch_id, claim_id,
-                ),
+    # Chunked multi-row bulk upserts (dramatically faster over remote Neon Postgres network)
+    claim_cols_ph = "(?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, '', '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    snap_cols_ph = "(?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    chunk_size = 200
+
+    for start in range(0, total_unique, chunk_size):
+        chunk = prepared_rows[start : start + chunk_size]
+
+        claim_placeholders = ",".join(claim_cols_ph for _ in chunk)
+        claim_params: List[Any] = []
+        snap_placeholders = ",".join(snap_cols_ph for _ in chunk)
+        snap_params: List[Any] = []
+
+        for item in chunk:
+            bal = item["claim_balance"]
+            claim_params.extend(
+                [
+                    item["claim_id"], item["client_id"], item["mrn_chart"], item["payer"],
+                    item["location"], item["dos"], item["cpt_code"], bal, bal,
+                    item["aging_days"], item["aging_bucket"], item["priority"], item["inv_status"],
+                    item["action_code"], item["status_code"], item["nearing_tfl"], item["exceeding_tfl"],
+                    item["tfl_limit"], item["tfl_days_remaining"], item["tfl_status"], batch_id,
+                ]
             )
-            updated += 1
-        else:
-            conn.execute(
-                """
-                INSERT INTO claims (
-                    claim_id, client_id, mrn_chart, payer, provider, location, dos, cpt_code, billed_amount, claim_balance,
-                    aging_days, aging_bucket, worked_by, last_touch_date, priority, inventory_status,
-                    action_code, status_code, nearing_tfl, exceeding_tfl, tfl_limit, tfl_days_remaining, tfl_status, upload_batch_id
-                ) VALUES (?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, '', '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    claim_id, cid, mrn_chart, payer, location, dos, cpt_code, billed_amount, claim_balance,
-                    aging_days, aging_bucket, priority, inv_status,
-                    action_code, status_code, nearing_tfl, exceeding_tfl, tfl_limit, tfl_days, tfl_status, batch_id,
-                ),
+            snap_params.extend(
+                [
+                    batch_id, item["client_id"], item["claim_id"], item["mrn_chart"],
+                    item["payer"], item["aging_days"], item["aging_bucket"], bal, item["inv_status"],
+                ]
             )
-            inserted += 1
-
-        total_ar += claim_balance
-        if aging_days > 90:
-            ar_90_plus += claim_balance
 
         conn.execute(
-            """
+            f"""
+            INSERT INTO claims (
+                claim_id, client_id, mrn_chart, payer, provider, location, dos, cpt_code, billed_amount, claim_balance,
+                aging_days, aging_bucket, worked_by, last_touch_date, priority, inventory_status,
+                action_code, status_code, nearing_tfl, exceeding_tfl, tfl_limit, tfl_days_remaining, tfl_status, upload_batch_id
+            ) VALUES {claim_placeholders}
+            ON CONFLICT (claim_id) DO UPDATE SET
+                client_id=excluded.client_id,
+                mrn_chart=excluded.mrn_chart,
+                payer=excluded.payer,
+                provider='',
+                location=excluded.location,
+                dos=excluded.dos,
+                cpt_code=excluded.cpt_code,
+                billed_amount=excluded.billed_amount,
+                claim_balance=excluded.claim_balance,
+                aging_days=excluded.aging_days,
+                aging_bucket=excluded.aging_bucket,
+                worked_by='',
+                last_touch_date='',
+                priority=excluded.priority,
+                inventory_status=excluded.inventory_status,
+                action_code=excluded.action_code,
+                status_code=excluded.status_code,
+                nearing_tfl=excluded.nearing_tfl,
+                exceeding_tfl=excluded.exceeding_tfl,
+                tfl_limit=excluded.tfl_limit,
+                tfl_days_remaining=excluded.tfl_days_remaining,
+                tfl_status=excluded.tfl_status,
+                upload_batch_id=excluded.upload_batch_id,
+                updated_at=CURRENT_TIMESTAMP
+            """,
+            claim_params,
+        )
+
+        conn.execute(
+            f"""
             INSERT INTO upload_claim_snapshots (
                 upload_batch_id, client_id, claim_id, mrn_chart, payer, aging_days, aging_bucket, claim_balance, inventory_status
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES {snap_placeholders}
             ON CONFLICT (upload_batch_id, claim_id) DO UPDATE SET
                 mrn_chart=excluded.mrn_chart,
                 payer=excluded.payer,
@@ -715,9 +739,14 @@ def import_aging_file(
                 claim_balance=excluded.claim_balance,
                 inventory_status=excluded.inventory_status
             """,
-            (batch_id, cid, claim_id, mrn_chart, payer, aging_days, aging_bucket, claim_balance, inv_status),
+            snap_params,
         )
 
+        done_cnt = min(total_unique, start + len(chunk))
+        pct = 60 + int(round((done_cnt / max(total_unique, 1)) * 32))
+        report(pct, f"Saving claims batch ({done_cnt} / {total_unique} unique Visit/Claim #s)...", done_cnt, total_unique)
+
+    report(95, "Finalizing weekly comparison & dashboard trends...", total_unique, total_unique)
     conn.execute(
         """
         UPDATE aging_uploads
@@ -747,6 +776,8 @@ def import_aging_file(
         ).fetchall()
         if len(snap_cids) == 1:
             comparison = compare_upload_batches(conn, snap_cids[0][0], current_batch_id=batch_id)
+
+    report(100, "Upload complete!", total_unique, total_unique)
 
     return {
         "batch_id": batch_id,

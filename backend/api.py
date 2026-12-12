@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import base64
 import json
+import secrets
 import sqlite3
+import threading
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -433,6 +435,20 @@ def _enrich_findings(conn: sqlite3.Connection, raw_rows: List[Any], ref_today: O
                 f["reminder_stage_label"] = f"{rem_cnt} Reminders Sent (Next in {days_left}d)"
 
     return findings
+
+
+_UPLOAD_JOBS_LOCK = threading.Lock()
+_UPLOAD_JOBS: Dict[str, Dict[str, Any]] = {}
+
+
+def _set_upload_job(job_id: str, **updates: Any) -> None:
+    with _UPLOAD_JOBS_LOCK:
+        job = _UPLOAD_JOBS.setdefault(job_id, {"job_id": job_id})
+        job.update(updates)
+        if len(_UPLOAD_JOBS) > 50:
+            oldest = next(iter(_UPLOAD_JOBS))
+            if oldest != job_id:
+                _UPLOAD_JOBS.pop(oldest, None)
 
 
 def _json_resp(status: int, payload: Any) -> Tuple[int, str, bytes]:
@@ -1176,6 +1192,19 @@ def handle_api_request(
             st, ct, bd = _json_resp(200, comp)
             return st, ct, bd, extra_headers
 
+        if method == "GET" and path.startswith("/api/aging-uploads/progress/"):
+            denied = require_perm("upload_aging")
+            if denied:
+                return denied
+            job_id = path.split("/api/aging-uploads/progress/", 1)[1].strip()
+            with _UPLOAD_JOBS_LOCK:
+                job = dict(_UPLOAD_JOBS.get(job_id) or {})
+            if not job:
+                st, ct, bd = _json_resp(404, {"error": "Upload job not found."})
+                return st, ct, bd, extra_headers
+            st, ct, bd = _json_resp(200, job)
+            return st, ct, bd, extra_headers
+
         if method == "GET" and path == "/api/aging-uploads":
             rows = [
                 dict(r)
@@ -1208,6 +1237,63 @@ def handle_api_request(
                 return st, ct, bd, extra_headers
 
             default_cid = int(data["client_id"]) if data.get("client_id") else None
+            notes_val = data.get("notes") or ""
+            is_async = bool(data.get("async")) or query.get("async", [""])[0] in ("1", "true")
+
+            if is_async:
+                job_id = secrets.token_hex(8)
+                _set_upload_job(
+                    job_id,
+                    status="running",
+                    percent=25,
+                    stage=f"Starting import for {file_name}...",
+                    processed=0,
+                    total=0,
+                )
+
+                def _run_job() -> None:
+                    try:
+                        with get_conn(db_path) as job_conn:
+                            res = import_aging_file(
+                                job_conn,
+                                file_bytes,
+                                file_name,
+                                uploaded_by=actor,
+                                actor_role=role,
+                                default_client_id=default_cid,
+                                notes=notes_val,
+                                progress_cb=lambda pct, stg, proc, tot: _set_upload_job(
+                                    job_id,
+                                    status="running",
+                                    percent=pct,
+                                    stage=stg,
+                                    processed=proc,
+                                    total=tot,
+                                ),
+                            )
+                        _set_upload_job(job_id, status="completed", percent=100, stage="Upload complete!", result=res)
+                    except AgingValidationError as exc:
+                        _set_upload_job(
+                            job_id,
+                            status="failed",
+                            percent=100,
+                            stage="Validation failed",
+                            error=str(exc),
+                            validation_errors=exc.errors,
+                        )
+                    except Exception as exc:
+                        _set_upload_job(
+                            job_id,
+                            status="failed",
+                            percent=100,
+                            stage="Upload failed",
+                            error=str(exc),
+                        )
+
+                threading.Thread(target=_run_job, daemon=True).start()
+                st, ct, bd = _json_resp(202, {"job_id": job_id, "status": "running", "percent": 25, "stage": f"Queued {file_name}..."})
+                return st, ct, bd, extra_headers
+
             try:
                 result = import_aging_file(
                     conn,
@@ -1216,7 +1302,7 @@ def handle_api_request(
                     uploaded_by=actor,
                     actor_role=role,
                     default_client_id=default_cid,
-                    notes=data.get("notes") or "",
+                    notes=notes_val,
                 )
             except AgingValidationError as exc:
                 st, ct, bd = _json_resp(400, {"error": str(exc), "validation_errors": exc.errors})

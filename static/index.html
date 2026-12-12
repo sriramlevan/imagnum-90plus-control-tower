@@ -5,6 +5,13 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>iMagnum 90+ AR Control Tower | Healthcare RCM Command Center</title>
   <link rel="stylesheet" href="/css/styles.css" />
+  <script>
+    try {
+      if (sessionStorage.getItem("ct_token")) {
+        document.documentElement.classList.add("auth-booting");
+      }
+    } catch (e) {}
+  </script>
 </head>
 <body>
   <!-- Login Page Overlay -->
@@ -136,8 +143,8 @@
       <div class="sidebar-footer">
         <div class="rbac-card">
           <div class="rbac-label">Signed-In Session</div>
-          <div style="font-weight:700;font-size:13px;color:#fff" id="actor-display">Sriram Levan</div>
-          <div style="font-size:11px;color:#93c5fd;margin-top:2px" id="role-display">Administrator</div>
+          <div style="font-weight:700;font-size:13px;color:#fff" id="actor-display">Signing in...</div>
+          <div style="font-size:11px;color:#93c5fd;margin-top:2px" id="role-display">Verifying session</div>
           <button type="button" class="btn btn-sm btn-outline" id="logout-btn" style="width:100%;justify-content:center;margin-top:8px;background:#0f172a;color:#e2e8f0;border-color:#334155">Sign Out</button>
         </div>
       </div>

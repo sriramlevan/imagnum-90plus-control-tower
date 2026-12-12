@@ -754,9 +754,20 @@ class ControlTowerTests(unittest.TestCase):
         self.assertEqual(res["unique_claims"], 350)
         self.assertEqual(res["inserted_rows"], 350)
 
-        st, _, dbd = self._call("DELETE", f"/api/aging-uploads/{res['batch_id']}")
-        self.assertEqual(st, 200)
-        self.assertEqual(json.loads(dbd)["removed_claims"], 350)
+        st, _, dbd = self._call("DELETE", f"/api/aging-uploads/{res['batch_id']}?async=1")
+        self.assertEqual(st, 202)
+        del_job = json.loads(dbd)["job_id"]
+        del_prog = {}
+        for _ in range(50):
+            st, _, pbd = self._call("GET", f"/api/aging-uploads/progress/{del_job}")
+            self.assertEqual(st, 200)
+            del_prog = json.loads(pbd)
+            if del_prog.get("status") in ("completed", "failed"):
+                break
+            time.sleep(0.05)
+        self.assertEqual(del_prog.get("status"), "completed")
+        self.assertEqual(del_prog.get("percent"), 100)
+        self.assertEqual(del_prog["result"]["removed_claims"], 350)
 
 
 if __name__ == "__main__":

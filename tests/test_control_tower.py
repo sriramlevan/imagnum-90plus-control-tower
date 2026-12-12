@@ -769,6 +769,18 @@ class ControlTowerTests(unittest.TestCase):
         self.assertEqual(del_prog.get("percent"), 100)
         self.assertEqual(del_prog["result"]["removed_claims"], 350)
 
+    def test_refresh_boot_guard_prevents_login_flash(self) -> None:
+        root = Path(__file__).resolve().parents[1] / "static"
+        index_html = (root / "index.html").read_text(encoding="utf-8")
+        styles_css = (root / "css" / "styles.css").read_text(encoding="utf-8")
+        app_js = (root / "js" / "app.js").read_text(encoding="utf-8")
+        self.assertIn('sessionStorage.getItem("ct_token")', index_html)
+        self.assertIn("auth-booting", index_html)
+        self.assertIn("html.auth-booting #login-screen", styles_css)
+        self.assertIn("html.auth-booting #app-shell", styles_css)
+        self.assertIn("resolveRestoredView", app_js)
+        self.assertIn("ct_view", app_js)
+
 
 if __name__ == "__main__":
     unittest.main()

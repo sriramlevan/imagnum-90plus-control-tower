@@ -10,7 +10,7 @@ import threading
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 from backend.ai_engine import (
     answer_ai_query,
@@ -82,6 +82,42 @@ def extract_filters(query: Dict[str, List[str]]) -> Dict[str, Any]:
         if vals and vals[0].strip():
             out[k] = vals[0].strip()
     return out
+
+
+def _delete_claims_by_ids(conn: Any, raw_claim_ids: List[str]) -> Tuple[int, float]:
+    """Delete claims and finding links in SQL chunks; returns (deleted_count, removed_balance)."""
+    seen = set()
+    claim_ids: List[str] = []
+    for raw in raw_claim_ids:
+        cid = str(raw or "").strip()
+        if cid and cid not in seen:
+            seen.add(cid)
+            claim_ids.append(cid)
+    if not claim_ids:
+        return 0, 0.0
+
+    total_deleted = 0
+    removed_balance = 0.0
+    chunk_size = 250
+    for idx in range(0, len(claim_ids), chunk_size):
+        chunk = claim_ids[idx : idx + chunk_size]
+        ph = ",".join("?" for _ in chunk)
+        rows = conn.execute(
+            f"SELECT claim_id, claim_balance FROM claims WHERE claim_id IN ({ph})",
+            tuple(chunk),
+        ).fetchall()
+        if not rows:
+            continue
+        matched_ids = [r["claim_id"] for r in rows]
+        removed_balance += sum(float(r["claim_balance"] or 0.0) for r in rows)
+        mph = ",".join("?" for _ in matched_ids)
+        conn.execute(f"DELETE FROM finding_claims WHERE claim_id IN ({mph})", tuple(matched_ids))
+        conn.execute(f"DELETE FROM claims WHERE claim_id IN ({mph})", tuple(matched_ids))
+        total_deleted += len(matched_ids)
+
+    if total_deleted > 0:
+        sync_current_month_trend(conn)
+    return total_deleted, round(removed_balance, 2)
 
 
 def compute_kpis_and_breakdowns(conn: sqlite3.Connection, filters: Dict[str, Any]) -> Dict[str, Any]:
@@ -1095,7 +1131,7 @@ def handle_api_request(
             denied = require_perm("edit_claims")
             if denied:
                 return denied
-            claim_id = path.split("/api/claims/", 1)[1]
+            claim_id = unquote(path.split("/api/claims/", 1)[1]).strip()
             data = parse_json_body()
             existing = conn.execute("SELECT * FROM claims WHERE claim_id = ?", (claim_id,)).fetchone()
             if not existing:
@@ -1169,6 +1205,61 @@ def handle_api_request(
             log_audit(conn, actor, role, "No Touch Inventory", "BULK_ASSIGN", f"{len(claim_ids)} claims", f"Assigned to {worked_by}")
             sync_current_month_trend(conn)
             st, ct, bd = _json_resp(200, {"updated_count": len(claim_ids), "worked_by": worked_by})
+            return st, ct, bd, extra_headers
+
+        if method == "DELETE" and path.startswith("/api/claims/"):
+            denied = require_perm("edit_claims")
+            if denied:
+                return denied
+            claim_id = unquote(path.split("/api/claims/", 1)[1]).strip()
+            if not claim_id:
+                st, ct, bd = _json_resp(400, {"error": "claim_id is required."})
+                return st, ct, bd, extra_headers
+            deleted_cnt, removed_bal = _delete_claims_by_ids(conn, [claim_id])
+            if deleted_cnt == 0:
+                st, ct, bd = _json_resp(404, {"error": f"Claim {claim_id} not found."})
+                return st, ct, bd, extra_headers
+            log_audit(
+                conn,
+                actor,
+                role,
+                "Claim Inventory",
+                "CLAIM_DELETED",
+                claim_id,
+                f"Deleted claim (Balance=${removed_bal:,.2f})",
+            )
+            st, ct, bd = _json_resp(
+                200,
+                {"claim_id": claim_id, "deleted_count": deleted_cnt, "removed_balance": removed_bal},
+            )
+            return st, ct, bd, extra_headers
+
+        if method == "POST" and path == "/api/claims/bulk-delete":
+            denied = require_perm("edit_claims")
+            if denied:
+                return denied
+            data = parse_json_body()
+            claim_ids = [str(c).strip() for c in (data.get("claim_ids") or []) if str(c).strip()]
+            if not claim_ids:
+                st, ct, bd = _json_resp(400, {"error": "claim_ids is required."})
+                return st, ct, bd, extra_headers
+            deleted_cnt, removed_bal = _delete_claims_by_ids(conn, claim_ids)
+            if deleted_cnt == 0:
+                st, ct, bd = _json_resp(404, {"error": "No matching claims found to delete."})
+                return st, ct, bd, extra_headers
+            log_audit(
+                conn,
+                actor,
+                role,
+                "Claim Inventory",
+                "BULK_CLAIM_DELETE",
+                f"{deleted_cnt} claims",
+                f"Deleted {deleted_cnt} claim(s) (Balance=${removed_bal:,.2f})",
+            )
+            st, ct, bd = _json_resp(
+                200,
+                {"deleted_count": deleted_cnt, "removed_balance": removed_bal},
+            )
             return st, ct, bd, extra_headers
 
         # 7. Aging Upload & Weekly Comparison

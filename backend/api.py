@@ -841,8 +841,18 @@ def handle_api_request(
 
                 om = ops_scores.setdefault(
                     d["ops_manager"],
-                    {"ops_manager": d["ops_manager"], "clients": 0, "compliant": 0, "total_ar": 0.0, "ar_90_plus": 0.0},
+                    {
+                        "ops_manager": d["ops_manager"],
+                        "supervisors": set(),
+                        "clients": 0,
+                        "compliant": 0,
+                        "total_ar": 0.0,
+                        "ar_90_plus": 0.0,
+                    },
                 )
+                sup_name = (d.get("supervisor") or "").strip()
+                if sup_name:
+                    om["supervisors"].add(sup_name)
                 om["clients"] += 1
                 if pct <= target:
                     om["compliant"] += 1
@@ -871,6 +881,8 @@ def handle_api_request(
 
             ops_list = []
             for om in ops_scores.values():
+                sup_list = sorted(om.get("supervisors") or set())
+                om["supervisors"] = ", ".join(sup_list)
                 om["pct_90_plus"] = round((om["ar_90_plus"] / om["total_ar"] * 100.0), 2) if om["total_ar"] > 0 else 0.0
                 om["total_ar"] = round(om["total_ar"], 2)
                 om["ar_90_plus"] = round(om["ar_90_plus"], 2)

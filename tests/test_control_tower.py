@@ -791,6 +791,9 @@ class ControlTowerTests(unittest.TestCase):
         self.assertIn("resolveRestoredView", app_js)
         self.assertIn("ct_view", app_js)
         self.assertIn("setSidebarHidden", app_js)
+        self.assertIn('data-view="ai_recommendations"', index_html)
+        self.assertIn("renderAiRecommendations", app_js)
+        self.assertEqual(app_js.count("confirmAndDeleteClaims(ids, refreshFn)"), 1)
 
     def test_delete_single_and_bulk_claims(self) -> None:
         st, _, bd = self._call("GET", "/api/claims?page_size=5")

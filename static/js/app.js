@@ -793,13 +793,14 @@ async function renderLeadershipDashboard(root) {
         <div class="card-header"><h3 class="card-title">Ops Manager Leaderboard</h3></div>
         <div class="table-wrap">
           <table>
-            <thead><tr><th>Ops Manager</th><th>Clients</th><th>&le;5%</th><th>90+ AR %</th></tr></thead>
+            <thead><tr><th>Ops Manager</th><th>Supervisor</th><th>Clients</th><th>&le;5%</th><th>90+ AR %</th></tr></thead>
             <tbody>
               ${data.ops_scorecard
                 .map(
                   (o) => `
                 <tr>
                   <td><strong>${escapeHtml(o.ops_manager)}</strong></td>
+                  <td>${escapeHtml(o.supervisors || "—")}</td>
                   <td class="num">${o.clients}</td>
                   <td class="num">${o.compliant}/${o.clients}</td>
                   <td><span class="badge ${o.pct_90_plus <= 5 ? "badge-success" : o.pct_90_plus <= 7.5 ? "badge-warn" : "badge-danger"} num">${o.pct_90_plus}%</span></td>
@@ -836,7 +837,7 @@ async function renderLeadershipDashboard(root) {
         <table>
           <thead>
             <tr>
-              <th>Code</th><th>Client Name</th><th>Specialty</th><th>Ops Manager</th>
+              <th>Code</th><th>Client Name</th><th>Specialty</th><th>Ops Manager</th><th>Supervisor</th>
               <th>Total AR</th><th>90+ AR</th><th>90+ %</th><th>Gap to 5%</th><th>TFL Risk</th><th>No Touch</th><th>Status</th>
             </tr>
           </thead>
@@ -850,7 +851,7 @@ async function renderLeadershipDashboard(root) {
     const q = (document.getElementById("lead-search").value || "").toLowerCase();
     const tier = document.getElementById("lead-tier").value;
     const rows = data.clients.filter((c) => {
-      if (q && !c.client_name.toLowerCase().includes(q) && !c.client_code.toLowerCase().includes(q) && !c.specialty.toLowerCase().includes(q)) return false;
+      if (q && !c.client_name.toLowerCase().includes(q) && !c.client_code.toLowerCase().includes(q) && !c.specialty.toLowerCase().includes(q) && !(c.supervisor || "").toLowerCase().includes(q) && !(c.ops_manager || "").toLowerCase().includes(q)) return false;
       if (tier === "above_target" && c.compliance_tier === "Compliant") return false;
       if (tier === "critical" && c.compliance_tier !== "Critical") return false;
       if (tier === "compliant" && c.compliance_tier !== "Compliant") return false;
@@ -864,6 +865,7 @@ async function renderLeadershipDashboard(root) {
         <td><a href="#" class="lead-drill" data-cid="${c.id}" style="color:#1d4ed8;font-weight:600;text-decoration:none">${escapeHtml(c.client_name)}</a></td>
         <td>${escapeHtml(c.specialty)}</td>
         <td>${escapeHtml(c.ops_manager)}</td>
+        <td>${escapeHtml(c.supervisor || "—")}</td>
         <td class="num">${fmtCurrency(c.total_ar)}</td>
         <td class="num">${fmtCurrency(c.ar_90_plus)}</td>
         <td class="num"><strong>${c.pct_90_plus}%</strong></td>

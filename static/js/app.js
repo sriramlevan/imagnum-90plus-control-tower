@@ -1852,7 +1852,11 @@ async function renderAgingUpload(root) {
       if (e.dataTransfer.files?.[0]) handleUploadFile(e.dataTransfer.files[0]);
     });
     inp.addEventListener("change", () => {
-      if (inp.files?.[0]) handleUploadFile(inp.files[0]);
+      if (inp.files?.[0]) {
+        const picked = inp.files[0];
+        inp.value = "";
+        handleUploadFile(picked);
+      }
     });
   }
 }
@@ -1982,31 +1986,132 @@ function renderWeeklyComparePanel(comp) {
   `;
 }
 
+function renderUploadProgress(fileName, percent, stageText, processed = 0, total = 0) {
+  const box = document.getElementById("upload-result-box");
+  if (!box) return;
+  const pct = Math.max(0, Math.min(100, Math.round(Number(percent || 0))));
+  const countLine = total > 0 ? `<span class="num"><strong>${processed.toLocaleString()}</strong> / ${total.toLocaleString()} claims</span>` : "";
+  box.innerHTML = `
+    <div style="background:#eef2ff;border:1px solid #c7d2fe;color:#1e1b4b;padding:14px 16px;border-radius:10px;font-size:12.5px">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
+        <div>
+          <strong>Uploading: ${escapeHtml(fileName)}</strong>
+          <div style="font-size:12px;color:#4338ca;margin-top:2px">${escapeHtml(stageText || "Processing...")}</div>
+        </div>
+        <div style="text-align:right">
+          <div style="font-size:22px;font-weight:800;color:#4f46e5" class="num">${pct}%</div>
+          <div style="font-size:11px;color:#475569">${countLine}</div>
+        </div>
+      </div>
+      <div style="height:10px;background:#e0e7ff;border-radius:999px;overflow:hidden">
+        <div style="height:100%;width:${pct}%;background:linear-gradient(90deg,#4f46e5,#7c3aed);border-radius:999px;transition:width 0.25s ease"></div>
+      </div>
+    </div>
+  `;
+}
+
+function readFileAsBase64(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const res = String(reader.result || "");
+      const idx = res.indexOf(",");
+      resolve(idx >= 0 ? res.slice(idx + 1) : res);
+    };
+    reader.onerror = () => reject(new Error("Failed to read file from disk."));
+    reader.readAsDataURL(file);
+  });
+}
+
+function postUploadWithProgress(payload, onUploadPct) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", "/api/aging-uploads?async=1", true);
+    xhr.setRequestHeader("Content-Type", "application/json");
+    xhr.setRequestHeader("X-Role", state.role);
+    xhr.setRequestHeader("X-Actor", state.actor);
+    if (state.token) xhr.setRequestHeader("Authorization", `Bearer ${state.token}`);
+
+    xhr.upload.onprogress = (ev) => {
+      if (ev.lengthComputable && onUploadPct) {
+        const netPct = 5 + Math.round((ev.loaded / Math.max(ev.total, 1)) * 20);
+        onUploadPct(netPct, ev.loaded, ev.total);
+      }
+    };
+    xhr.onload = () => {
+      let data = {};
+      try {
+        data = xhr.responseText ? JSON.parse(xhr.responseText) : {};
+      } catch {
+        data = {};
+      }
+      if (xhr.status >= 200 && xhr.status < 300) {
+        resolve(data);
+      } else {
+        const err = new Error(data.error || `Upload failed (${xhr.status})`);
+        err.data = data;
+        reject(err);
+      }
+    };
+    xhr.onerror = () => reject(new Error("Network error while uploading file."));
+    xhr.send(JSON.stringify(payload));
+  });
+}
+
 async function handleUploadFile(file) {
   const box = document.getElementById("upload-result-box");
-  box.innerHTML = `<span class="badge badge-info">Uploading &amp; parsing ${escapeHtml(file.name)}...</span>`;
-  const buf = await file.arrayBuffer();
-  const bytes = new Uint8Array(buf);
-  let bin = "";
-  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
-  const b64 = btoa(bin);
   const clientId = document.getElementById("upload-client-id")?.value || "";
   try {
-    const res = await apiFetch("/api/aging-uploads", {
-      method: "POST",
-      body: {
+    renderUploadProgress(file.name, 4, "Reading file...", 0, 0);
+    const b64 = await readFileAsBase64(file);
+    renderUploadProgress(file.name, 8, "Transferring file to Control Tower...", 0, 0);
+
+    const startRes = await postUploadWithProgress(
+      {
         file_name: file.name,
         content_base64: b64,
         client_id: clientId || null,
+        async: true,
       },
-    });
+      (pct, loaded, total) => {
+        const kbDone = Math.round(loaded / 1024);
+        const kbTot = Math.max(1, Math.round(total / 1024));
+        renderUploadProgress(file.name, pct, `Sending file (${kbDone} KB / ${kbTot} KB)...`, 0, 0);
+      }
+    );
+
+    let res = startRes;
+    if (startRes.job_id) {
+      renderUploadProgress(file.name, startRes.percent || 25, startRes.stage || "Parsing & validating rows...", 0, 0);
+      while (true) {
+        await new Promise((r) => setTimeout(r, 300));
+        const prog = await apiFetch(`/api/aging-uploads/progress/${encodeURIComponent(startRes.job_id)}`);
+        renderUploadProgress(
+          file.name,
+          prog.percent ?? 50,
+          prog.stage || "Processing...",
+          prog.processed || 0,
+          prog.total || 0
+        );
+        if (prog.status === "completed") {
+          res = prog.result;
+          break;
+        }
+        if (prog.status === "failed") {
+          const err = new Error(prog.error || "Upload validation failed.");
+          err.data = prog;
+          throw err;
+        }
+      }
+    }
+
     state.lastUploadSummary = res;
     if (clientId) state.compareClientId = clientId;
     await loadFilterOptions();
     const strippedMsg = res.phi_columns_stripped?.length
       ? ` (PHI Guard stripped: ${res.phi_columns_stripped.join(", ")})`
       : "";
-    showToast(`Imported ${res.inserted_rows} new, ${res.updated_rows} updated claims${strippedMsg}`, "success");
+    showToast(`100% Complete — Imported ${res.inserted_rows} new, ${res.updated_rows} updated claims${strippedMsg}`, "success");
     await renderCurrentView();
   } catch (err) {
     const details = err.data?.validation_errors || [];

@@ -794,6 +794,7 @@ class ControlTowerTests(unittest.TestCase):
         self.assertIn("resolveRestoredView", app_js)
         self.assertIn("ct_view", app_js)
         self.assertIn("setSidebarHidden", app_js)
+        self.assertEqual(app_js.count("setSidebarHidden(true)"), 1)
         self.assertIn('data-view="ai_recommendations"', index_html)
         self.assertIn("renderAiRecommendations", app_js)
         self.assertEqual(app_js.count("confirmAndDeleteClaims(ids, refreshFn)"), 1)

@@ -1082,13 +1082,21 @@ def handle_api_request(
                     where_sql = f"{where_sql} AND 1=0"
             page = max(1, int(query.get("page", ["1"])[0]))
             page_size = min(200, max(10, int(query.get("page_size", ["50"])[0])))
-            sort_by = query.get("sort", ["aging_days"])[0]
-            sort_col = {
-                "aging_days": "c.aging_days DESC, c.claim_balance DESC",
-                "claim_balance": "c.claim_balance DESC, c.aging_days DESC",
-                "tfl": "c.exceeding_tfl DESC, c.tfl_days_remaining ASC, c.claim_balance DESC",
-                "client": "cl.client_name ASC, c.claim_balance DESC",
-            }.get(sort_by, "c.aging_days DESC, c.claim_balance DESC")
+            sort_by = (query.get("sort", ["aging_days"])[0] or "aging_days").strip()
+            raw_dir = (query.get("sort_dir", [""])[0] or "").strip().lower()
+            sort_specs = {
+                "aging_days": ("c.aging_days", "desc"),
+                "claim_balance": ("c.claim_balance", "desc"),
+                "tfl": ("c.tfl_days_remaining", "asc"),
+                "client": ("LOWER(cl.client_name)", "asc"),
+                "claim_id": ("LOWER(c.claim_id)", "asc"),
+                "mrn_chart": ("LOWER(c.mrn_chart)", "asc"),
+                "payer": ("LOWER(c.payer)", "asc"),
+                "worked_by": ("LOWER(COALESCE(c.worked_by, ''))", "asc"),
+                "inventory_status": ("LOWER(c.inventory_status)", "asc"),
+                "status_code": ("LOWER(c.status_code)", "asc"),
+                "action_code": ("LOWER(COALESCE(c.action_code, ''))", "asc"),
+            }
 
             total_cnt = conn.execute(
                 f"SELECT COUNT(*) FROM claims c JOIN clients cl ON c.client_id = cl.id WHERE {where_sql}",
@@ -1096,26 +1104,65 @@ def handle_api_request(
             ).fetchone()[0]
 
             offset = (page - 1) * page_size
-            rows = conn.execute(
-                f"""
-                SELECT c.*, cl.client_name, cl.client_code, cl.high_dollar_threshold
-                FROM claims c
-                JOIN clients cl ON c.client_id = cl.id
-                WHERE {where_sql}
-                ORDER BY {sort_col}
-                LIMIT ? OFFSET ?
-                """,
-                [*params, page_size, offset],
-            ).fetchall()
+            if sort_by in ("ai_score", "ai_action_code"):
+                eff_dir = raw_dir if raw_dir in ("asc", "desc") else ("desc" if sort_by == "ai_score" else "asc")
+                all_rows = conn.execute(
+                    f"""
+                    SELECT c.*, cl.client_name, cl.client_code, cl.high_dollar_threshold
+                    FROM claims c
+                    JOIN clients cl ON c.client_id = cl.id
+                    WHERE {where_sql}
+                    """,
+                    params,
+                ).fetchall()
+                scored_all = []
+                for r in all_rows:
+                    d = dict(r)
+                    is_yta = is_yet_to_address(d["status_code"])
+                    d["is_high_dollar"] = is_yta and (d["claim_balance"] >= float(d["high_dollar_threshold"] or 5000.0))
+                    d["is_no_touch"] = is_yta
+                    d.update(score_claim(d))
+                    scored_all.append(d)
+                if sort_by == "ai_score":
+                    scored_all.sort(
+                        key=lambda x: (int(x["ai_score"]), float(x["claim_balance"])),
+                        reverse=(eff_dir == "desc"),
+                    )
+                else:
+                    scored_all.sort(
+                        key=lambda x: ((x.get("ai_action_code") or "").lower(), -int(x["ai_score"])),
+                        reverse=(eff_dir == "desc"),
+                    )
+                enriched = scored_all[offset : offset + page_size]
+            else:
+                sql_expr, def_dir = sort_specs.get(sort_by, ("c.aging_days", "desc"))
+                eff_dir = raw_dir if raw_dir in ("asc", "desc") else def_dir
+                sql_dir = "ASC" if eff_dir == "asc" else "DESC"
+                if sort_by == "tfl" and not raw_dir:
+                    order_clause = "c.exceeding_tfl DESC, c.tfl_days_remaining ASC, c.claim_balance DESC"
+                else:
+                    tie = "c.aging_days DESC" if sort_by == "claim_balance" else "c.claim_balance DESC"
+                    order_clause = f"{sql_expr} {sql_dir}, {tie}, c.id ASC"
+                rows = conn.execute(
+                    f"""
+                    SELECT c.*, cl.client_name, cl.client_code, cl.high_dollar_threshold
+                    FROM claims c
+                    JOIN clients cl ON c.client_id = cl.id
+                    WHERE {where_sql}
+                    ORDER BY {order_clause}
+                    LIMIT ? OFFSET ?
+                    """,
+                    [*params, page_size, offset],
+                ).fetchall()
 
-            enriched = []
-            for r in rows:
-                d = dict(r)
-                is_yta = is_yet_to_address(d["status_code"])
-                d["is_high_dollar"] = is_yta and (d["claim_balance"] >= float(d["high_dollar_threshold"] or 5000.0))
-                d["is_no_touch"] = is_yta
-                d.update(score_claim(d))
-                enriched.append(d)
+                enriched = []
+                for r in rows:
+                    d = dict(r)
+                    is_yta = is_yet_to_address(d["status_code"])
+                    d["is_high_dollar"] = is_yta and (d["claim_balance"] >= float(d["high_dollar_threshold"] or 5000.0))
+                    d["is_no_touch"] = is_yta
+                    d.update(score_claim(d))
+                    enriched.append(d)
             _attach_finding_flags(conn, enriched)
 
             st, ct, bd = _json_resp(

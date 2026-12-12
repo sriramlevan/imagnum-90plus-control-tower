@@ -517,19 +517,32 @@ class ControlTowerTests(unittest.TestCase):
         d75 = (td - timedelta(days=75)).strftime("%Y-%m-%d")
         d120 = (td - timedelta(days=120)).strftime("%Y-%m-%d")
 
-        # 1. Invalid upload with 'Yettoaddress' status code -> rejected 400 with exact field error
-        yetto_csv = (
+        # 1. Custom client-specific Status Code & Action Code are accepted verbatim; only 'Yet to address' drives unworked rules
+        custom_csv = (
             "Visit/Claim #,Client Code,MRN / Chart #,Payer,Location,DOS,Claim Balance,Aging Days,Aging Bucket,Action Code,Status Code,TFL Limit\n"
-            f"BAD-00,CLT-001,MRN-B00,Aetna,Main Clinic,{d75},9000,75,61-90,PAYER_CALL,Yettoaddress,180\n"
+            f"CUST-01,CLT-001,MRN-C01,Aetna,Main Clinic,{d75},9500,75,61-90,CLIENT_CUSTOM_ACT,CLIENT-DENIAL-99,180\n"
+            f"CUST-02,CLT-001,MRN-C02,Aetna,Main Clinic,{d75},9500,75,61-90,,Yet to Address,180\n"
         )
-        st, _, bd = self._call("POST", "/api/aging-uploads", {"file_name": "yetto.csv", "csv_text": yetto_csv})
-        self.assertEqual(st, 400)
-        self.assertIn("Yettoaddress", json.loads(bd)["error"])
+        st, _, bd = self._call("POST", "/api/aging-uploads", {"file_name": "custom_codes.csv", "csv_text": custom_csv})
+        self.assertEqual(st, 201)
+        cust_bid = json.loads(bd)["batch_id"]
 
-        # 1b. Multi-field invalid upload -> catches all invalid fields in validation_errors
+        # Verify custom Status Code & Action Code dynamically appear in filter options & only CUST-02 enters No Touch / High Dollar
+        st, _, obd = self._call("GET", "/api/filters/options")
+        opts = json.loads(obd)
+        self.assertIn("CLIENT-DENIAL-99", opts["status_codes"])
+        self.assertIn("CLIENT_CUSTOM_ACT", opts["action_codes"])
+
+        st, _, ntbd = self._call("GET", "/api/claims?queue=no_touch&search=CUST-")
+        self.assertEqual([c["claim_id"] for c in json.loads(ntbd)["claims"]], ["CUST-02"])
+        st, _, hdbd = self._call("GET", "/api/claims?queue=high_dollar&search=CUST-")
+        self.assertEqual([c["claim_id"] for c in json.loads(hdbd)["claims"]], ["CUST-02"])
+        self._call("DELETE", f"/api/aging-uploads/{cust_bid}")
+
+        # 1b. Multi-field invalid upload -> catches invalid non-status/action fields in validation_errors (and blank Status Code)
         bad_csv = (
             "Visit/Claim #,Client Code,MRN / Chart #,Payer,Location,DOS,Claim Balance,Aging Days,Aging Bucket,Action Code,Status Code,TFL Limit\n"
-            f"BAD-01,CLT-999,MRN-B01,12345,N/A,{d75},-50,75,0-30,BAD_ACT,Yettoaddress,0\n"
+            f"BAD-01,CLT-999,MRN-B01,12345,N/A,{d75},-50,75,0-30,CUSTOM_ACT,,0\n"
         )
         st, _, bd = self._call("POST", "/api/aging-uploads", {"file_name": "bad.csv", "csv_text": bad_csv})
         self.assertEqual(st, 400)
@@ -540,9 +553,7 @@ class ControlTowerTests(unittest.TestCase):
         self.assertIn("Location", joined_errs)
         self.assertIn("Claim Balance", joined_errs)
         self.assertIn("Aging Bucket", joined_errs)
-        self.assertIn("Action Code", joined_errs)
         self.assertIn("Status Code", joined_errs)
-        self.assertIn("Yettoaddress", joined_errs)
         self.assertIn("TFL Limit", joined_errs)
 
         # Verify rejected upload did NOT insert BAD-01

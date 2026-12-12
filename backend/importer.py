@@ -294,7 +294,7 @@ def _validate_aging_bucket(bucket_raw: str, aging_days: Optional[int]) -> Tuple[
         low = int(m_plus.group(1))
         if aging_days is not None and aging_days < low and not (low == 180 and aging_days >= 180):
             return None, f"'{bucket_raw}' does not match Aging Days {aging_days} (expected '{bucket_from_days(aging_days)}')."
-        return (bucket_from_days(aging_days) if aging_days is not None else "180+"), None
+        return (bucket_from_days(aging_days) if aging_days is not None else ("365+" if low >= 365 else "181-365")), None
 
     # Check range A-B (e.g. 0-30, 31-60, 61-90, 91-120, 121-180, 181-365, 181-360, 91-180)
     m_range = re.fullmatch(r"(\d+)-(\d+)", cleaned_nospace)
@@ -307,7 +307,7 @@ def _validate_aging_bucket(bucket_raw: str, aging_days: Optional[int]) -> Tuple[
         return (bucket_from_days(aging_days) if aging_days is not None else bucket_from_days(high)), None
 
     return None, (
-        f"Invalid value '{bucket_raw}'. Use standard buckets (0-30, 31-60, 61-90, 91-120, 121-180, 180+, 181-365, 365+)."
+        f"Invalid value '{bucket_raw}'. Use standard buckets (0-30, 31-60, 61-90, 91-120, 121-180, 181-365, 365+)."
     )
 
 

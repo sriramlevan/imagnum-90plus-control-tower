@@ -22,9 +22,11 @@ from backend.ai_engine import (
 from backend.db import (
     ACTION_CODES,
     AGING_BUCKETS,
+    BUCKETS_90_PLUS,
     INVENTORY_STATUSES,
     ROLES,
     STATUS_CODES,
+    bucket_from_days,
     build_claim_where,
     classify_tfl,
     get_app_env,
@@ -158,7 +160,7 @@ def compute_kpis_and_breakdowns(conn: sqlite3.Connection, filters: Dict[str, Any
         if is_90:
             total_90_ar += bal
 
-        b_key = c["aging_bucket"] if c["aging_bucket"] in bucket_map else "180+"
+        b_key = c["aging_bucket"] if c["aging_bucket"] in bucket_map else bucket_from_days(int(c["aging_days"] or 0))
         bucket_map[b_key]["amount"] += bal
         bucket_map[b_key]["count"] += 1
 
@@ -254,7 +256,7 @@ def compute_kpis_and_breakdowns(conn: sqlite3.Connection, filters: Dict[str, Any
             "bucket": b,
             "amount": round(bucket_map[b]["amount"], 2),
             "count": bucket_map[b]["count"],
-            "is_90_plus": b in ("91-120", "121-180", "180+"),
+            "is_90_plus": b in BUCKETS_90_PLUS,
         }
         for b in AGING_BUCKETS
     ]

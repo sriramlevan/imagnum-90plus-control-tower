@@ -12,8 +12,8 @@ from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 DEFAULT_DB_PATH = Path(__file__).resolve().parent.parent / "data" / "control_tower.db"
 
-AGING_BUCKETS = ["0-30", "31-60", "61-90", "91-120", "121-180", "180+"]
-BUCKETS_90_PLUS = ("91-120", "121-180", "180+")
+AGING_BUCKETS = ["0-30", "31-60", "61-90", "91-120", "121-180", "181-365", "365+"]
+BUCKETS_90_PLUS = ("91-120", "121-180", "181-365", "365+")
 
 ROLES = [
     "Administrator",
@@ -278,7 +278,19 @@ def bucket_from_days(aging_days: int) -> str:
         return "91-120"
     if aging_days <= 180:
         return "121-180"
-    return "180+"
+    if aging_days <= 365:
+        return "181-365"
+    return "365+"
+
+
+def _migrate_legacy_180_buckets(conn: Any) -> None:
+    """Split legacy '180+' aging_bucket rows into '181-365' and '365+' based on aging_days."""
+    conn.execute(
+        "UPDATE claims SET aging_bucket = CASE WHEN aging_days > 365 THEN '365+' ELSE '181-365' END WHERE aging_bucket = '180+'"
+    )
+    conn.execute(
+        "UPDATE upload_claim_snapshots SET aging_bucket = CASE WHEN aging_days > 365 THEN '365+' ELSE '181-365' END WHERE aging_bucket = '180+'"
+    )
 
 
 def _init_postgres_schema(conn: Any) -> None:
@@ -507,6 +519,7 @@ def _init_postgres_schema(conn: Any) -> None:
     ]
     for s in stmts:
         conn.execute(s)
+    _migrate_legacy_180_buckets(conn)
 
 
 def init_schema(conn: Any) -> None:
@@ -769,6 +782,7 @@ def init_schema(conn: Any) -> None:
     ):
         if col_name not in f_cols:
             conn.execute(f"ALTER TABLE findings ADD COLUMN {col_name} {col_def}")
+    _migrate_legacy_180_buckets(conn)
 
 
 def log_audit(
@@ -1122,7 +1136,7 @@ def seed_database(conn: sqlite3.Connection) -> None:
     closed_demo = [
         (batch_ids[0], client_ids[0], "CLM-W1-CLS-901", "MRN-109901", "UnitedHealthcare", 142, "121-180", 14800.0, "In Progress"),
         (batch_ids[0], client_ids[0], "CLM-W1-CLS-902", "MRN-109902", "Aetna", 118, "91-120", 9650.0, "Escalated"),
-        (batch_ids[0], client_ids[0], "CLM-W1-CLS-903", "MRN-109903", "Cigna", 195, "180+", 11200.0, "Appeal Filed"),
+        (batch_ids[0], client_ids[0], "CLM-W1-CLS-903", "MRN-109903", "Cigna", 195, "181-365", 11200.0, "Appeal Filed"),
         (batch_ids[0], client_ids[0], "CLM-W1-CLS-041", "MRN-109041", "BlueCross BlueShield", 54, "31-60", 3420.0, "In Progress"),
         (batch_ids[0], client_ids[0], "CLM-W1-CLS-042", "MRN-109042", "Medicare Part B", 28, "0-30", 1890.0, "Pending Payer"),
     ]

@@ -94,9 +94,9 @@ def score_claim(row: Dict[str, Any]) -> Dict[str, Any]:
         score += 10
 
     # Aging weight (up to 22 pts)
-    if aging_days >= 180:
+    if aging_days >= 181:
         score += 22
-        reasons.append(f"Severe 180+ aging ({aging_days}d)")
+        reasons.append(f"Severe 181+ aging ({aging_days}d)")
     elif aging_days >= 121:
         score += 17
         reasons.append(f"121-180d aged ({aging_days}d)")
@@ -327,7 +327,7 @@ def generate_ai_recommendations(conn: sqlite3.Connection, filters: Dict[str, Any
                 "severity": "High",
                 "title": f"Reassign {no_touch_90_cnt} unworked 90+ claims (${no_touch_90_val:,.0f})",
                 "summary": (
-                    "Unassigned No-Touch claims in the 91-180+ day window lose ~12% collectability per 30 days. "
+                    "Unassigned No-Touch claims in the 91-365+ day window lose ~12% collectability per 30 days. "
                     "Distribute top high-dollar No-Touch claims to senior AR analysts today."
                 ),
                 "impact_amount": round(no_touch_90_val, 2),
@@ -526,8 +526,10 @@ def _matches_bucket_filter(claim: Dict[str, Any], bucket_filter: str) -> bool:
 def _detect_bucket_in_question(q: str) -> str:
     import re
 
-    if re.search(r"\b180\+|over 180|above 180\b", q):
-        return "180+"
+    if re.search(r"\b365\+|over 365|above 365\b", q):
+        return "365+"
+    if "181-365" in q or "181 to 365" in q or re.search(r"\b180\+\b", q):
+        return "181-365"
     if "121-180" in q or "121 to 180" in q:
         return "121-180"
     if "91-120" in q or "91 to 120" in q:

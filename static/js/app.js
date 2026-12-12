@@ -1746,11 +1746,11 @@ async function renderAgingUpload(root) {
           </div>
           <div style="margin-bottom:12px">
             <div style="display:flex;justify-content:space-between;align-items:center">
-              <label style="font-size:12px;font-weight:600;color:#475569">Select Client for Weekly Upload (or auto-detect from file)</label>
+              <label style="font-size:12px;font-weight:600;color:#475569">Select Client for Weekly Upload <span style="color:#e11d48">*</span></label>
               ${canCreateClient ? `<button type="button" class="btn btn-sm btn-ghost" id="upload-new-client-btn">+ Create New Client</button>` : ""}
             </div>
-            <select id="upload-client-id" class="input" style="margin-top:4px">
-              <option value="">Auto-detect from file Client / Client Code column</option>
+            <select id="upload-client-id" class="input" required style="margin-top:4px">
+              <option value="">-- Select a Client (Required) --</option>
               ${(state.options?.clients || []).map((c) => `<option value="${c.id}" ${String(state.compareClientId || "") === String(c.id) ? "selected" : ""}>${escapeHtml(c.client_code)} — ${escapeHtml(c.client_name)}</option>`).join("")}
             </select>
           </div>
@@ -1932,10 +1932,25 @@ async function renderAgingUpload(root) {
     URL.revokeObjectURL(url);
   });
 
+  const clientSel = document.getElementById("upload-client-id");
+  clientSel?.addEventListener("change", () => {
+    if (clientSel.value) {
+      clientSel.style.borderColor = "";
+      const box = document.getElementById("upload-result-box");
+      if (box?.dataset?.clientErr === "1") {
+        box.innerHTML = "";
+        delete box.dataset.clientErr;
+      }
+    }
+  });
+
   const dz = document.getElementById("dropzone");
   const inp = document.getElementById("aging-file-input");
   if (dz && inp) {
-    dz.addEventListener("click", () => inp.click());
+    dz.addEventListener("click", () => {
+      if (!requireSelectedUploadClient()) return;
+      inp.click();
+    });
     dz.addEventListener("dragover", (e) => {
       e.preventDefault();
       dz.classList.add("dragover");
@@ -1944,6 +1959,7 @@ async function renderAgingUpload(root) {
     dz.addEventListener("drop", (e) => {
       e.preventDefault();
       dz.classList.remove("dragover");
+      if (!requireSelectedUploadClient()) return;
       if (e.dataTransfer.files?.[0]) handleUploadFile(e.dataTransfer.files[0]);
     });
     inp.addEventListener("change", () => {
@@ -2188,9 +2204,31 @@ function postUploadWithProgress(payload, onUploadPct) {
   });
 }
 
+function requireSelectedUploadClient() {
+  const clientSel = document.getElementById("upload-client-id");
+  const clientId = (clientSel?.value || "").trim();
+  const box = document.getElementById("upload-result-box");
+  if (!clientId) {
+    if (clientSel) {
+      clientSel.style.borderColor = "#e11d48";
+      clientSel.focus();
+    }
+    if (box) {
+      box.dataset.clientErr = "1";
+      box.innerHTML = `<div style="background:#fef2f2;border:1px solid #fecaca;color:#991b1b;padding:10px 12px;border-radius:8px;font-size:12.5px"><strong>Client Selection Required:</strong> Please select a Client before uploading an aging file.</div>`;
+    }
+    showToast("Please select a Client before uploading an aging file.", "error");
+    return "";
+  }
+  if (clientSel) clientSel.style.borderColor = "";
+  if (box?.dataset?.clientErr === "1") delete box.dataset.clientErr;
+  return clientId;
+}
+
 async function handleUploadFile(file) {
   const box = document.getElementById("upload-result-box");
-  const clientId = document.getElementById("upload-client-id")?.value || "";
+  const clientId = requireSelectedUploadClient();
+  if (!clientId) return;
   try {
     renderUploadProgress(file.name, 4, "Reading file...", 0, 0);
     const b64 = await readFileAsBase64(file);
@@ -2200,7 +2238,7 @@ async function handleUploadFile(file) {
       {
         file_name: file.name,
         content_base64: b64,
-        client_id: clientId || null,
+        client_id: Number(clientId),
         async: true,
       },
       (pct, loaded, total) => {

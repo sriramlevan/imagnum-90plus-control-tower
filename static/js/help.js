@@ -390,6 +390,7 @@ export const SECTION_HELP = {
     title: "Aging Upload & Weekly Comparison",
     purpose: "Weekly CSV/TSV/XLSX ingestion engine with PHI Guard, strict 12-field validation, batch deletion, and Week-over-Week closed claim analytics.",
     logic: [
+      "Client Selection Required: You must select a target Client from the dropdown before uploading an aging file; every row's Client Code must match the selected client.",
       "Required 13-Column Template: Visit/Claim #, Client Code, MRN / Chart #, Payer, Location, DOS, CPT, Claim Balance, Aging Days, Aging Bucket, Action Code, Status Code, TFL Limit.",
       "Multi-CPT Rollup: Multiple CPT rows sharing the same Visit/Claim # automatically roll up into 1 unique claim count (summing CPT line balances and joining unique CPT codes).",
       "PHI Guard auto-strips Patient Name, DOB, SSN, Member ID, Address, Phone, Email, Guarantor, and Admit/Discharge Dates (while preserving DOS & MRN / Chart #).",

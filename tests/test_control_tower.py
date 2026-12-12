@@ -907,6 +907,29 @@ class ControlTowerTests(unittest.TestCase):
         st, _, cbd = self._call("GET", "/api/claims?search=OLD-365-1")
         self.assertEqual(json.loads(cbd)["claims"][0]["aging_bucket"], "365+")
 
+    def test_claims_header_sorting_all_columns(self) -> None:
+        for sort_col, dir_val, extractor, reverse in [
+            ("claim_balance", "asc", lambda c: float(c["claim_balance"]), False),
+            ("claim_balance", "desc", lambda c: float(c["claim_balance"]), True),
+            ("aging_days", "asc", lambda c: int(c["aging_days"]), False),
+            ("aging_days", "desc", lambda c: int(c["aging_days"]), True),
+            ("ai_score", "desc", lambda c: int(c["ai_score"]), True),
+            ("ai_score", "asc", lambda c: int(c["ai_score"]), False),
+            ("payer", "asc", lambda c: c["payer"].lower(), False),
+        ]:
+            st, _, bd = self._call("GET", f"/api/claims?page_size=25&sort={sort_col}&sort_dir={dir_val}")
+            self.assertEqual(st, 200)
+            rows = json.loads(bd)["claims"]
+            vals = [extractor(r) for r in rows]
+            self.assertEqual(vals, sorted(vals, reverse=reverse), f"Failed sort for {sort_col} {dir_val}")
+
+        app_js = (Path(__file__).resolve().parents[1] / "static" / "js" / "app.js").read_text(encoding="utf-8")
+        styles_css = (Path(__file__).resolve().parents[1] / "static" / "css" / "styles.css").read_text(encoding="utf-8")
+        self.assertIn("renderSortableTh", app_js)
+        self.assertIn("toggleSortState", app_js)
+        self.assertIn("sortRowsLocally", app_js)
+        self.assertIn(".th-sort", styles_css)
+
 
 if __name__ == "__main__":
     unittest.main()

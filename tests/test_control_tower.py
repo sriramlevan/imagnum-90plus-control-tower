@@ -787,8 +787,10 @@ class ControlTowerTests(unittest.TestCase):
         self.assertIn("auth-booting", index_html)
         self.assertIn("html.auth-booting #login-screen", styles_css)
         self.assertIn("html.auth-booting #app-shell", styles_css)
+        self.assertIn("sidebar-hidden", styles_css)
         self.assertIn("resolveRestoredView", app_js)
         self.assertIn("ct_view", app_js)
+        self.assertIn("setSidebarHidden", app_js)
 
     def test_delete_single_and_bulk_claims(self) -> None:
         st, _, bd = self._call("GET", "/api/claims?page_size=5")

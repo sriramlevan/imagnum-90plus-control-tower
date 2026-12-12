@@ -802,52 +802,81 @@ def delete_upload_batch(
     batch_id: int,
     actor_name: str,
     actor_role: str,
+    progress_cb: Optional[Callable[[int, str, int, int], None]] = None,
 ) -> Dict[str, Any]:
-    """Delete a mistakenly uploaded aging batch and remove/revert its claims safely."""
+    """Delete a mistakenly uploaded aging batch using chunked SQL and remove/revert its claims safely."""
+    def report(pct: int, stage: str, processed: int = 0, total: int = 0) -> None:
+        if progress_cb:
+            progress_cb(pct, stage, processed, total)
+
     batch = conn.execute("SELECT * FROM aging_uploads WHERE id = ?", (batch_id,)).fetchone()
     if not batch:
         raise ValueError("Upload batch not found.")
 
+    report(12, f"Inspecting claims in {batch['file_name']}...", 0, 0)
     affected_claims = conn.execute(
         "SELECT id, claim_id FROM claims WHERE upload_batch_id = ?", (batch_id,)
     ).fetchall()
+    total_affected = len(affected_claims)
+    report(22, f"Checking prior snapshots for {total_affected} claim(s)...", 0, total_affected)
 
-    removed_claims = 0
-    restored_claims = 0
-    for row in affected_claims:
-        prev_snap = conn.execute(
+    latest_prev: Dict[str, Dict[str, Any]] = {}
+    all_cids = [r["claim_id"] for r in affected_claims]
+    for start in range(0, len(all_cids), 500):
+        chunk_cids = all_cids[start : start + 500]
+        ph = ",".join("?" for _ in chunk_cids)
+        snaps = conn.execute(
+            f"SELECT * FROM upload_claim_snapshots WHERE claim_id IN ({ph}) AND upload_batch_id != ? ORDER BY upload_batch_id DESC",
+            [*chunk_cids, batch_id],
+        ).fetchall()
+        for s in snaps:
+            if s["claim_id"] not in latest_prev:
+                latest_prev[s["claim_id"]] = dict(s)
+
+    to_delete_ids = [r["id"] for r in affected_claims if r["claim_id"] not in latest_prev]
+    to_restore = [(latest_prev[r["claim_id"]], r["id"]) for r in affected_claims if r["claim_id"] in latest_prev]
+
+    removed_claims = len(to_delete_ids)
+    restored_claims = len(to_restore)
+    processed = 0
+
+    for start in range(0, len(to_delete_ids), 250):
+        del_chunk = to_delete_ids[start : start + 250]
+        ph = ",".join("?" for _ in del_chunk)
+        conn.execute(f"DELETE FROM claims WHERE id IN ({ph})", del_chunk)
+        processed += len(del_chunk)
+        pct = 25 + int(round((processed / max(total_affected, 1)) * 60))
+        report(pct, f"Removing mistaken claims ({processed} / {total_affected})...", processed, total_affected)
+
+    for start in range(0, len(to_restore), 200):
+        res_chunk = to_restore[start : start + 200]
+        conn.executemany(
             """
-            SELECT * FROM upload_claim_snapshots
-            WHERE claim_id = ? AND upload_batch_id != ?
-            ORDER BY upload_batch_id DESC LIMIT 1
+            UPDATE claims
+            SET client_id=?, mrn_chart=?, payer=?, aging_days=?, aging_bucket=?,
+                claim_balance=?, inventory_status=?, upload_batch_id=?, updated_at=CURRENT_TIMESTAMP
+            WHERE id=?
             """,
-            (row["claim_id"], batch_id),
-        ).fetchone()
-        if prev_snap:
-            conn.execute(
-                """
-                UPDATE claims
-                SET client_id=?, mrn_chart=?, payer=?, aging_days=?, aging_bucket=?,
-                    claim_balance=?, inventory_status=?, upload_batch_id=?, updated_at=CURRENT_TIMESTAMP
-                WHERE id=?
-                """,
+            [
                 (
-                    prev_snap["client_id"],
-                    prev_snap["mrn_chart"],
-                    prev_snap["payer"],
-                    prev_snap["aging_days"],
-                    prev_snap["aging_bucket"],
-                    prev_snap["claim_balance"],
-                    prev_snap["inventory_status"],
-                    prev_snap["upload_batch_id"],
-                    row["id"],
-                ),
-            )
-            restored_claims += 1
-        else:
-            conn.execute("DELETE FROM claims WHERE id = ?", (row["id"],))
-            removed_claims += 1
+                    s["client_id"],
+                    s["mrn_chart"],
+                    s["payer"],
+                    s["aging_days"],
+                    s["aging_bucket"],
+                    s["claim_balance"],
+                    s["inventory_status"],
+                    s["upload_batch_id"],
+                    row_id,
+                )
+                for s, row_id in res_chunk
+            ],
+        )
+        processed += len(res_chunk)
+        pct = 25 + int(round((processed / max(total_affected, 1)) * 60))
+        report(pct, f"Reverting prior claims ({processed} / {total_affected})...", processed, total_affected)
 
+    report(90, "Cleaning up batch snapshots & refreshing KPIs...", total_affected, total_affected)
     conn.execute("DELETE FROM upload_claim_snapshots WHERE upload_batch_id = ?", (batch_id,))
     conn.execute("DELETE FROM aging_uploads WHERE id = ?", (batch_id,))
     sync_current_month_trend(conn)
@@ -860,6 +889,7 @@ def delete_upload_batch(
         batch["batch_code"],
         f"Deleted file={batch['file_name']}; RemovedClaims={removed_claims}; RestoredClaims={restored_claims}",
     )
+    report(100, "Batch deletion complete!", total_affected, total_affected)
     return {
         "deleted_batch_id": batch_id,
         "batch_code": batch["batch_code"],

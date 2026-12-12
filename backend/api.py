@@ -1323,6 +1323,54 @@ def handle_api_request(
             except ValueError:
                 st, ct, bd = _json_resp(400, {"error": "Invalid upload batch ID."})
                 return st, ct, bd, extra_headers
+
+            is_async = query.get("async", [""])[0] in ("1", "true")
+            if is_async:
+                batch = conn.execute("SELECT id, batch_code, file_name FROM aging_uploads WHERE id = ?", (batch_id,)).fetchone()
+                if not batch:
+                    st, ct, bd = _json_resp(404, {"error": "Upload batch not found."})
+                    return st, ct, bd, extra_headers
+                job_id = secrets.token_hex(8)
+                _set_upload_job(
+                    job_id,
+                    status="running",
+                    percent=8,
+                    stage=f"Preparing deletion for {batch['file_name']}...",
+                    processed=0,
+                    total=0,
+                )
+
+                def _run_del_job() -> None:
+                    try:
+                        with get_conn(db_path) as job_conn:
+                            res = delete_upload_batch(
+                                job_conn,
+                                batch_id,
+                                actor_name=actor,
+                                actor_role=role,
+                                progress_cb=lambda pct, stg, proc, tot: _set_upload_job(
+                                    job_id,
+                                    status="running",
+                                    percent=pct,
+                                    stage=stg,
+                                    processed=proc,
+                                    total=tot,
+                                ),
+                            )
+                        _set_upload_job(job_id, status="completed", percent=100, stage="Batch deletion complete!", result=res)
+                    except Exception as exc:
+                        _set_upload_job(
+                            job_id,
+                            status="failed",
+                            percent=100,
+                            stage="Deletion failed",
+                            error=str(exc),
+                        )
+
+                threading.Thread(target=_run_del_job, daemon=True).start()
+                st, ct, bd = _json_resp(202, {"job_id": job_id, "status": "running", "percent": 8, "stage": f"Queued deletion for {batch['file_name']}..."})
+                return st, ct, bd, extra_headers
+
             try:
                 del_res = delete_upload_batch(conn, batch_id, actor_name=actor, actor_role=role)
             except ValueError as exc:

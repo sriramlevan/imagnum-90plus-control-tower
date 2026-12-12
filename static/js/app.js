@@ -126,6 +126,11 @@ async function enterAuthenticatedApp() {
   await loadSession();
   state.currentView = resolveRestoredView();
   syncViewChrome(state.currentView);
+  try {
+    if (sessionStorage.getItem("ct_sidebar_hidden") === "1") {
+      setSidebarHidden(true);
+    }
+  } catch {}
   document.getElementById("login-screen").classList.add("hidden");
   document.getElementById("app-shell").classList.remove("hidden");
   document.documentElement.classList.remove("auth-booting");
@@ -173,26 +178,50 @@ function bindLoginEvents() {
   });
 }
 
+function setSidebarHidden(hidden) {
+  const shell = document.getElementById("app-shell");
+  const sidebar = document.getElementById("sidebar");
+  const btn = document.getElementById("mobile-menu-btn");
+  if (window.innerWidth <= 860) {
+    sidebar?.classList.toggle("open", !hidden);
+  } else {
+    shell?.classList.toggle("sidebar-hidden", hidden);
+  }
+  if (btn) btn.setAttribute("aria-expanded", hidden ? "false" : "true");
+  try {
+    sessionStorage.setItem("ct_sidebar_hidden", hidden ? "1" : "0");
+  } catch {}
+}
+
 function bindShellEvents() {
   document.querySelectorAll(".nav-item").forEach((btn) => {
     btn.addEventListener("click", () => {
       const view = btn.dataset.view;
       switchView(view);
-      document.getElementById("sidebar").classList.remove("open");
+      setSidebarHidden(true);
     });
   });
 
   document.getElementById("mobile-menu-btn").addEventListener("click", () => {
-    document.getElementById("sidebar").classList.toggle("open");
+    const shell = document.getElementById("app-shell");
+    const sidebar = document.getElementById("sidebar");
+    const currentlyHidden =
+      window.innerWidth <= 860
+        ? !sidebar?.classList.contains("open")
+        : Boolean(shell?.classList.contains("sidebar-hidden"));
+    setSidebarHidden(!currentlyHidden);
   });
 
   document.getElementById("logout-btn").addEventListener("click", async () => {
     await apiFetch("/api/auth/logout", { method: "POST" }).catch(() => {});
     state.token = "";
     state.currentView = "dashboard";
+    document.getElementById("app-shell")?.classList.remove("sidebar-hidden");
+    document.getElementById("sidebar")?.classList.remove("open");
     try {
       sessionStorage.removeItem("ct_token");
       sessionStorage.removeItem("ct_view");
+      sessionStorage.removeItem("ct_sidebar_hidden");
     } catch {}
     showLoginScreen();
     showToast("Signed out", "info");

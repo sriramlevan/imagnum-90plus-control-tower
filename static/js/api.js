@@ -17,6 +17,7 @@ export const state = {
   hideMovedFindings: false,
   findingFilterStage: "all",
   queueBucketTab: { no_touch: "ALL", high_dollar: "ALL" },
+  sortState: {},
 };
 
 export function buildQuery(paramsObj = {}) {

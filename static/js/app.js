@@ -540,21 +540,73 @@ async function renderExecutiveDashboard(root) {
       </div>
     </section>
 
-    ${renderTopAiWorkqueueCard(ai.top_claim_recommendations, canEdit, 10, true)}
+    ${renderTopAiWorkqueueCard(ai.top_claim_recommendations, canEdit, 10, true, "dashboard")}
   `;
 
-  bindDashboardQuickActions(root, () => renderExecutiveDashboard(root));
+  bindDashboardQuickActions(root, () => renderExecutiveDashboard(root), "dashboard", "ai_score", "desc");
 }
 
-function renderTopAiWorkqueueCard(claims, canEdit, limit = 10, showAiTabLink = false) {
-  const sliced = (claims || []).slice(0, limit);
+const DEFAULT_SORT_DIRS = {
+  ai_score: "desc",
+  claim_balance: "desc",
+  aging_days: "desc",
+  ai_est_recovery: "desc",
+  tfl: "asc",
+  tfl_days_remaining: "asc",
+  claim_count: "desc",
+  total_balance: "desc",
+  share_pct: "desc",
+  avg_aging_days: "desc",
+  yet_to_address_count: "desc",
+  tfl_risk_count: "desc",
+  rank: "asc",
+};
+
+function getSortState(key, fallbackField = "claim_balance", fallbackDir = "desc") {
+  if (!state.sortState) state.sortState = {};
+  return state.sortState[key] || { field: fallbackField, dir: fallbackDir };
+}
+
+function toggleSortState(key, field, fallbackField = "claim_balance", fallbackDir = "desc") {
+  const curr = getSortState(key, fallbackField, fallbackDir);
+  const nextDir = curr.field === field ? (curr.dir === "asc" ? "desc" : "asc") : (DEFAULT_SORT_DIRS[field] || "asc");
+  state.sortState[key] = { field, dir: nextDir };
+  return state.sortState[key];
+}
+
+function renderSortableTh(label, field, activeSort, sortKey = "") {
+  const isAct = activeSort && activeSort.field === field;
+  const ind = isAct ? (activeSort.dir === "asc" ? "&#9650;" : "&#9660;") : "&#8693;";
+  return `<th><button type="button" class="th-sort ${isAct ? "active" : ""}" data-sort-field="${escapeHtml(field)}"${sortKey ? ` data-sort-key="${escapeHtml(sortKey)}"` : ""}><span>${escapeHtml(label)}</span><span class="sort-ind">${ind}</span></button></th>`;
+}
+
+function sortRowsLocally(rows, sortObj) {
+  if (!sortObj?.field) return rows || [];
+  const f = sortObj.field;
+  const mult = sortObj.dir === "desc" ? -1 : 1;
+  const fieldAlias = { client: "client_name", tfl: "tfl_days_remaining" }[f] || f;
+  return [...(rows || [])].sort((a, b) => {
+    const va = a?.[fieldAlias] ?? "";
+    const vb = b?.[fieldAlias] ?? "";
+    const na = Number(va);
+    const nb = Number(vb);
+    if (va !== "" && vb !== "" && Number.isFinite(na) && Number.isFinite(nb)) {
+      return (na - nb) * mult;
+    }
+    return String(va).localeCompare(String(vb), undefined, { numeric: true, sensitivity: "base" }) * mult;
+  });
+}
+
+function renderTopAiWorkqueueCard(claims, canEdit, limit = 10, showAiTabLink = false, sortKey = "dashboard") {
+  const activeSort = getSortState(sortKey, "ai_score", "desc");
+  const sliced = sortRowsLocally((claims || []).slice(0, limit), activeSort);
   return `
     <!-- Top AI Next-Best-Action Claims Table -->
     <section class="card">
       <div class="card-header">
         <div>
           <h3 class="card-title">&#10024; AI Next-Best-Action Workqueue (Top ${limit} Highest-Leverage Claims)</h3>
-          <div class="card-subtitle">Scored 0-100 by Balance, TFL Window, No-Touch Status &amp; Recovery Probability</div>
+          <div class="card-subtitle">Scored 0-100 by Balance, TFL Window, No-Touch Status &amp; Recovery Probability &bull; Click any column header to sort</div>
         </div>
         <div style="display:flex;gap:8px;flex-wrap:wrap">
           ${showAiTabLink ? `<button class="btn btn-sm btn-ai" data-goto="ai_recommendations">&#10024; AI Recommendations Tab &rarr;</button>` : ""}
@@ -565,8 +617,17 @@ function renderTopAiWorkqueueCard(claims, canEdit, limit = 10, showAiTabLink = f
         <table>
           <thead>
             <tr>
-              <th>AI Score</th><th>Visit/Claim #</th><th>MRN / Chart #</th><th>Client</th><th>Payer</th><th>Age</th>
-              <th>Balance</th><th>Status Code</th><th>AI Next Action</th><th>Est. Recovery</th><th>Quick Actions</th>
+              ${renderSortableTh("AI Score", "ai_score", activeSort, sortKey)}
+              ${renderSortableTh("Visit/Claim #", "claim_id", activeSort, sortKey)}
+              ${renderSortableTh("MRN / Chart #", "mrn_chart", activeSort, sortKey)}
+              ${renderSortableTh("Client", "client", activeSort, sortKey)}
+              ${renderSortableTh("Payer", "payer", activeSort, sortKey)}
+              ${renderSortableTh("Age", "aging_days", activeSort, sortKey)}
+              ${renderSortableTh("Balance", "claim_balance", activeSort, sortKey)}
+              ${renderSortableTh("Status Code", "status_code", activeSort, sortKey)}
+              ${renderSortableTh("AI Next Action", "ai_action_code", activeSort, sortKey)}
+              ${renderSortableTh("Est. Recovery", "ai_est_recovery", activeSort, sortKey)}
+              <th>Quick Actions</th>
             </tr>
           </thead>
           <tbody>
@@ -605,7 +666,7 @@ function renderTopAiWorkqueueCard(claims, canEdit, limit = 10, showAiTabLink = f
   `;
 }
 
-function bindDashboardQuickActions(root, refreshFn) {
+function bindDashboardQuickActions(root, refreshFn, sortKey = "dashboard", fallbackField = "ai_score", fallbackDir = "desc") {
   root.querySelectorAll("[data-goto]").forEach((el) => {
     el.addEventListener("click", () => switchView(el.dataset.goto));
   });
@@ -617,6 +678,12 @@ function bindDashboardQuickActions(root, refreshFn) {
   });
   root.querySelectorAll(".act-del-claim").forEach((btn) => {
     btn.addEventListener("click", () => confirmAndDeleteClaims([btn.dataset.cid], refreshFn));
+  });
+  root.querySelectorAll(`.th-sort[data-sort-key="${sortKey}"]`).forEach((btn) => {
+    btn.addEventListener("click", () => {
+      toggleSortState(sortKey, btn.dataset.sortField, fallbackField, fallbackDir);
+      refreshFn();
+    });
   });
 }
 
@@ -711,10 +778,10 @@ async function renderAiRecommendations(root) {
       </div>
     </section>
 
-    ${renderTopAiWorkqueueCard(ai.top_claim_recommendations, canEdit, 20, false)}
+    ${renderTopAiWorkqueueCard(ai.top_claim_recommendations, canEdit, 20, false, "ai_recommendations")}
   `;
 
-  bindDashboardQuickActions(root, () => renderAiRecommendations(root));
+  bindDashboardQuickActions(root, () => renderAiRecommendations(root), "ai_recommendations", "ai_score", "desc");
 }
 
 /* ==================== 2. LEADERSHIP DASHBOARD ==================== */
@@ -879,15 +946,27 @@ function renderWorkqueueToolbar() {
   `;
 }
 
-function renderWorkqueueTable(claims, canEdit, emptyMessage) {
+function renderWorkqueueTable(claims, canEdit, emptyMessage, activeSort = null, sortKey = "wq") {
   return `
     <div class="table-wrap" style="margin-top:8px">
       <table>
         <thead>
           <tr>
             <th><input type="checkbox" id="chk-all-wq" title="Select all claims"/></th>
-            <th>AI Score</th><th>Visit/Claim #</th><th>MRN / Chart #</th><th>Client</th><th>Payer</th><th>Age / Bucket</th>
-            <th>Balance</th><th>TFL Window</th><th>Worked By</th><th>Inv Status</th><th>Status Code</th><th>Action Code</th><th>AI Recommendation</th><th>Tools</th>
+            ${renderSortableTh("AI Score", "ai_score", activeSort, sortKey)}
+            ${renderSortableTh("Visit/Claim #", "claim_id", activeSort, sortKey)}
+            ${renderSortableTh("MRN / Chart #", "mrn_chart", activeSort, sortKey)}
+            ${renderSortableTh("Client", "client", activeSort, sortKey)}
+            ${renderSortableTh("Payer", "payer", activeSort, sortKey)}
+            ${renderSortableTh("Age / Bucket", "aging_days", activeSort, sortKey)}
+            ${renderSortableTh("Balance", "claim_balance", activeSort, sortKey)}
+            ${renderSortableTh("TFL Window", "tfl", activeSort, sortKey)}
+            ${renderSortableTh("Worked By", "worked_by", activeSort, sortKey)}
+            ${renderSortableTh("Inv Status", "inventory_status", activeSort, sortKey)}
+            ${renderSortableTh("Status Code", "status_code", activeSort, sortKey)}
+            ${renderSortableTh("Action Code", "action_code", activeSort, sortKey)}
+            ${renderSortableTh("AI Recommendation", "ai_action_code", activeSort, sortKey)}
+            <th>Tools</th>
           </tr>
         </thead>
         <tbody>
@@ -970,7 +1049,7 @@ function renderWorkqueueTable(claims, canEdit, emptyMessage) {
   `;
 }
 
-function bindWorkqueueEvents(root, claims, refreshFn) {
+function bindWorkqueueEvents(root, claims, refreshFn, sortKey = "wq", defaultSortField = "claim_balance", defaultSortDir = "desc") {
   const claimMap = Object.fromEntries(claims.map((c) => [c.claim_id, c]));
   const chkAll = document.getElementById("chk-all-wq");
   const updateSummary = () => {
@@ -1031,6 +1110,13 @@ function bindWorkqueueEvents(root, claims, refreshFn) {
   root.querySelectorAll(".act-del-claim").forEach((btn) => {
     btn.addEventListener("click", () => confirmAndDeleteClaims([btn.dataset.cid], refreshFn));
   });
+
+  root.querySelectorAll(`.th-sort[data-sort-key="${sortKey}"]`).forEach((btn) => {
+    btn.addEventListener("click", () => {
+      toggleSortState(sortKey, btn.dataset.sortField, defaultSortField, defaultSortDir);
+      refreshFn();
+    });
+  });
 }
 
 /* ==================== 2B. PRIORITY WORK QUEUE (4 BUCKET TABS) ==================== */
@@ -1051,7 +1137,9 @@ async function renderPriorityWorkQueue(root) {
   const extraHide = state.hideMovedFindings ? "1" : "";
   const countsQuery = buildQuery({ ...state.filters, hide_moved_findings: extraHide });
   const tabKey = state.pqTab || "90+";
-  const qClaims = buildQuery({ ...state.filters, aging_bucket: tabKey, hide_moved_findings: extraHide, sort: "claim_balance", page_size: 80 });
+  const sortKey = "priority_queue";
+  const activeSort = getSortState(sortKey, "claim_balance", "desc");
+  const qClaims = buildQuery({ ...state.filters, aging_bucket: tabKey, hide_moved_findings: extraHide, sort: activeSort.field, sort_dir: activeSort.dir, page_size: 80 });
   const [countsData, claimsData] = await Promise.all([
     apiFetch(`/api/claims/bucket-counts${countsQuery}`),
     apiFetch(`/api/claims${qClaims}`),
@@ -1083,7 +1171,7 @@ async function renderPriorityWorkQueue(root) {
           .join("")}
       </div>
       ${renderWorkqueueToolbar()}
-      ${renderWorkqueueTable(claims, canEdit, `No claims in ${tabKey} bucket matching current filters.`)}
+      ${renderWorkqueueTable(claims, canEdit, `No claims in ${tabKey} bucket matching current filters.`, activeSort, sortKey)}
     </div>
   `;
 
@@ -1093,7 +1181,7 @@ async function renderPriorityWorkQueue(root) {
       renderPriorityWorkQueue(root);
     });
   });
-  bindWorkqueueEvents(root, claims, () => renderPriorityWorkQueue(root));
+  bindWorkqueueEvents(root, claims, () => renderPriorityWorkQueue(root), sortKey, "claim_balance", "desc");
 }
 
 /* ==================== 2C. TOP 10 INSURANCE CLAIMS (BUCKET-WISE BY HIGHER DOLLAR VALUE) ==================== */
@@ -1103,7 +1191,11 @@ async function renderTopPayerQueue(root) {
   const baseFilter = { ...state.filters, hide_moved_findings: extraHide };
   if (bucketTab !== "ALL") baseFilter.aging_bucket = bucketTab;
 
-  const claimsFilter = { ...baseFilter, queue: "top_payers", sort: "claim_balance", page_size: 80 };
+  const claimsSortKey = "top_payers";
+  const payerSortKey = "top_payers_summary";
+  const activeClaimsSort = getSortState(claimsSortKey, "claim_balance", "desc");
+  const activePayerSort = getSortState(payerSortKey, "rank", "asc");
+  const claimsFilter = { ...baseFilter, queue: "top_payers", sort: activeClaimsSort.field, sort_dir: activeClaimsSort.dir, page_size: 80 };
   if (state.selectedTopPayer) claimsFilter.payer = state.selectedTopPayer;
 
   const [countsData, topPayerRes, claimsData] = await Promise.all([
@@ -1113,7 +1205,7 @@ async function renderTopPayerQueue(root) {
   ]);
 
   const bmap = countsData.buckets || {};
-  const topPayers = topPayerRes.top_payers || [];
+  const topPayers = sortRowsLocally(topPayerRes.top_payers || [], activePayerSort);
   const claims = claimsData.claims || [];
   const canEdit = hasPerm("edit_claims");
 
@@ -1149,8 +1241,15 @@ async function renderTopPayerQueue(root) {
         <table>
           <thead>
             <tr>
-              <th>Rank</th><th>Insurance Payer</th><th>Open Claims</th><th>Total Balance ($)</th>
-              <th>% Share of Bucket</th><th>Avg Aging</th><th>Yet to Address</th><th>TFL Risk Claims</th><th>Action</th>
+              ${renderSortableTh("Rank", "rank", activePayerSort, payerSortKey)}
+              ${renderSortableTh("Insurance Payer", "payer", activePayerSort, payerSortKey)}
+              ${renderSortableTh("Open Claims", "claim_count", activePayerSort, payerSortKey)}
+              ${renderSortableTh("Total Balance ($)", "total_balance", activePayerSort, payerSortKey)}
+              ${renderSortableTh("% Share of Bucket", "share_pct", activePayerSort, payerSortKey)}
+              ${renderSortableTh("Avg Aging", "avg_aging_days", activePayerSort, payerSortKey)}
+              ${renderSortableTh("Yet to Address", "yet_to_address_count", activePayerSort, payerSortKey)}
+              ${renderSortableTh("TFL Risk Claims", "tfl_risk_count", activePayerSort, payerSortKey)}
+              <th>Action</th>
             </tr>
           </thead>
           <tbody>
@@ -1184,7 +1283,9 @@ async function renderTopPayerQueue(root) {
         canEdit,
         state.selectedTopPayer
           ? `No claims for ${state.selectedTopPayer} in ${bucketTab} bucket.`
-          : `No claims across Top 10 payers in ${bucketTab} bucket.`
+          : `No claims across Top 10 payers in ${bucketTab} bucket.`,
+        activeClaimsSort,
+        claimsSortKey
       )}
     </div>
   `;
@@ -1207,17 +1308,26 @@ async function renderTopPayerQueue(root) {
     state.selectedTopPayer = "";
     renderTopPayerQueue(root);
   });
-  bindWorkqueueEvents(root, claims, () => renderTopPayerQueue(root));
+  root.querySelectorAll(`.th-sort[data-sort-key="${payerSortKey}"]`).forEach((btn) => {
+    btn.addEventListener("click", () => {
+      toggleSortState(payerSortKey, btn.dataset.sortField, "rank", "asc");
+      renderTopPayerQueue(root);
+    });
+  });
+  bindWorkqueueEvents(root, claims, () => renderTopPayerQueue(root), claimsSortKey, "claim_balance", "desc");
 }
 
 /* ==================== 3, 4, 5. CLAIMS WORKQUEUES (HIGH DOLLAR / NO TOUCH / TFL) ==================== */
 async function renderClaimsQueue(root, queueType, heading) {
-  const sort = queueType === "high_dollar" ? "claim_balance" : queueType === "tfl_all" ? "tfl" : "aging_days";
+  const defField = queueType === "high_dollar" ? "claim_balance" : queueType === "tfl_all" ? "tfl" : "aging_days";
+  const defDir = queueType === "tfl_all" ? "asc" : "desc";
+  const sortKey = `queue_${queueType}`;
+  const activeSort = getSortState(sortKey, defField, defDir);
   const isBucketedQueue = queueType === "no_touch" || queueType === "high_dollar";
   const bucketTab = isBucketedQueue ? state.queueBucketTab?.[queueType] || "ALL" : "";
   const activeQueue = queueType === "tfl_all" && state.tflSubFilter ? state.tflSubFilter : queueType;
   const extraHide = state.hideMovedFindings ? "1" : "";
-  const claimParams = { ...state.filters, queue: activeQueue, hide_moved_findings: extraHide, sort, page_size: 60 };
+  const claimParams = { ...state.filters, queue: activeQueue, hide_moved_findings: extraHide, sort: activeSort.field, sort_dir: activeSort.dir, page_size: 60 };
   if (isBucketedQueue && bucketTab && bucketTab !== "ALL") {
     claimParams.aging_bucket = bucketTab;
   }
@@ -1314,7 +1424,7 @@ async function renderClaimsQueue(root, queueType, heading) {
       ${bucketBar}
       ${bulkBar}
       ${renderWorkqueueToolbar()}
-      ${renderWorkqueueTable(claims, canEdit, "No claims matching current filters in this queue/bucket.")}
+      ${renderWorkqueueTable(claims, canEdit, "No claims matching current filters in this queue/bucket.", activeSort, sortKey)}
     </div>
   `;
 
@@ -1337,7 +1447,7 @@ async function renderClaimsQueue(root, queueType, heading) {
     renderClaimsQueue(root, queueType, heading);
   });
 
-  bindWorkqueueEvents(root, claims, () => renderClaimsQueue(root, queueType, heading));
+  bindWorkqueueEvents(root, claims, () => renderClaimsQueue(root, queueType, heading), sortKey, defField, defDir);
 
   if (queueType === "no_touch") {
     document.getElementById("bulk-assign-btn")?.addEventListener("click", async () => {

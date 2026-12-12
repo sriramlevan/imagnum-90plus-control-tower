@@ -22,7 +22,8 @@ import {
 } from "./help.js";
 
 const VIEW_META = {
-  dashboard: ["Executive Dashboard", "Real-time multi-client 90+ AR command & AI path-to-5% intelligence"],
+  dashboard: ["Executive Dashboard", "Real-time multi-client 90+ AR command & KPI telemetry"],
+  ai_recommendations: ["AI Recommendations", "Path-to-5% intelligence, prioritized interventions & top AI leverage claims"],
   leadership: ["Leadership Dashboard", "100+ client portfolio compliance matrix & Operations Manager scorecards"],
   priority_queue: ["Priority Work Queue", "Segmented claim workqueues across 90+, 61-90, 31-60, and 0-30 aging buckets"],
   top_payers: ["Top 10 Insurance Claims", "Top 10 higher-dollar insurance payers segmented by aging bucket"],
@@ -362,7 +363,7 @@ function syncViewChrome(view) {
   const [title, sub] = VIEW_META[view] || ["Control Tower", ""];
   document.getElementById("page-title").textContent = title;
   document.getElementById("page-subtitle").textContent = sub;
-  const showFilterBar = ["dashboard", "priority_queue", "top_payers", "high_dollar", "no_touch", "nearing_tfl"].includes(view);
+  const showFilterBar = ["dashboard", "ai_recommendations", "priority_queue", "top_payers", "high_dollar", "no_touch", "nearing_tfl"].includes(view);
   document.getElementById("global-filter-bar").classList.toggle("hidden", !showFilterBar);
 }
 
@@ -382,6 +383,9 @@ async function renderCurrentView() {
     switch (state.currentView) {
       case "dashboard":
         await renderExecutiveDashboard(root);
+        break;
+      case "ai_recommendations":
+        await renderAiRecommendations(root);
         break;
       case "leadership":
         await renderLeadershipDashboard(root);
@@ -508,7 +512,124 @@ async function renderExecutiveDashboard(root) {
       </div>
     </section>
 
-    <!-- AI Recommendation Command Center -->
+    <!-- Charts Row -->
+    <section class="grid-2">
+      <div class="card">
+        <div class="card-header">
+          <div><h3 class="card-title">Aging Bucket Distribution</h3><div class="card-subtitle">90+ buckets highlighted in orange/red</div></div>
+        </div>
+        ${renderAgingBucketChart(data.aging_buckets)}
+      </div>
+      <div class="card">
+        <div class="card-header">
+          <div><h3 class="card-title">90+ AR % Trajectory vs. 5.0% Target</h3><div class="card-subtitle">6-month enterprise reduction trend</div></div>
+        </div>
+        ${renderTrendChart(data.monthly_trends)}
+      </div>
+    </section>
+
+    <!-- Breakdown Row -->
+    <section class="grid-2">
+      <div class="card">
+        <div class="card-header"><h3 class="card-title">Top Payers by 90+ AR Exposure</h3></div>
+        ${renderHorizontalBars(data.payer_breakdown, "payer", "ar_90_plus", "#4f46e5")}
+      </div>
+      <div class="card">
+        <div class="card-header"><h3 class="card-title">Top Denial / Status Codes in 90+ AR</h3></div>
+        ${renderHorizontalBars(data.status_breakdown, "status_code", "amount", "#e11d48")}
+      </div>
+    </section>
+
+    ${renderTopAiWorkqueueCard(ai.top_claim_recommendations, canEdit, 10, true)}
+  `;
+
+  bindDashboardQuickActions(root, () => renderExecutiveDashboard(root));
+}
+
+function renderTopAiWorkqueueCard(claims, canEdit, limit = 10, showAiTabLink = false) {
+  const sliced = (claims || []).slice(0, limit);
+  return `
+    <!-- Top AI Next-Best-Action Claims Table -->
+    <section class="card">
+      <div class="card-header">
+        <div>
+          <h3 class="card-title">&#10024; AI Next-Best-Action Workqueue (Top ${limit} Highest-Leverage Claims)</h3>
+          <div class="card-subtitle">Scored 0-100 by Balance, TFL Window, No-Touch Status &amp; Recovery Probability</div>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
+          ${showAiTabLink ? `<button class="btn btn-sm btn-ai" data-goto="ai_recommendations">&#10024; AI Recommendations Tab &rarr;</button>` : ""}
+          <button class="btn btn-sm btn-outline" data-goto="high_dollar">View Full Queues &rarr;</button>
+        </div>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>AI Score</th><th>Visit/Claim #</th><th>MRN / Chart #</th><th>Client</th><th>Payer</th><th>Age</th>
+              <th>Balance</th><th>Status Code</th><th>AI Next Action</th><th>Est. Recovery</th><th>Quick Actions</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${
+              sliced.length
+                ? sliced
+                    .map(
+                      (c) => `
+              <tr>
+                <td><span class="badge ${c.ai_score >= 80 ? "badge-danger" : "badge-ai"} num">${c.ai_score}/100</span></td>
+                <td><strong>${escapeHtml(c.claim_id)}</strong><div style="font-size:11px;color:#64748b">${escapeHtml(c.ai_rationale)}</div></td>
+                <td class="num">${escapeHtml(c.mrn_chart || "—")}</td>
+                <td>${escapeHtml(c.client_name)}</td>
+                <td>${escapeHtml(c.payer)}</td>
+                <td class="num">${c.aging_days}d ${c.exceeding_tfl ? '<span class="badge badge-danger">TFL Past</span>' : c.nearing_tfl ? `<span class="badge badge-warn">${c.tfl_days_remaining}d TFL</span>` : ""}</td>
+                <td class="num"><strong>${fmtCurrency(c.claim_balance)}</strong></td>
+                <td><span class="badge badge-neutral">${escapeHtml(c.status_code)}</span></td>
+                <td><span class="badge badge-info">${escapeHtml(c.ai_action_code)}</span><div style="font-size:11px;color:#475569;max-width:240px">${escapeHtml(c.ai_recommendation)}</div></td>
+                <td class="num" style="color:#059669;font-weight:700">${fmtCurrency(c.ai_est_recovery)} <span style="font-size:11px;color:#64748b">(${c.ai_recovery_prob}%)</span></td>
+                <td>
+                  <div style="display:flex;gap:5px;flex-wrap:wrap">
+                    <button class="btn btn-sm btn-outline act-ai-esc" data-claim='${escapeHtml(JSON.stringify({ client_id: c.client_id, client_name: c.client_name, payer: c.payer, claim_id: c.claim_id, balance: c.claim_balance, status_code: c.status_code, tfl_days: c.tfl_days_remaining, nearing_tfl: c.nearing_tfl, exceeding_tfl: c.exceeding_tfl }))}'>AI Escalate</button>
+                    <button class="btn btn-sm btn-ghost act-ai-find" data-claim='${escapeHtml(JSON.stringify({ client_id: c.client_id, claim_id: c.claim_id, balance: c.claim_balance, status_code: c.status_code, payer: c.payer }))}'>+ Finding</button>
+                    ${canEdit ? `<button class="btn btn-sm btn-danger act-del-claim" data-cid="${escapeHtml(c.claim_id)}">Delete</button>` : ""}
+                  </div>
+                </td>
+              </tr>`
+                    )
+                    .join("")
+                : `<tr><td colspan="11" style="text-align:center;color:#64748b;padding:24px">No claims uploaded yet. Create a client in Client Master and upload your first aging file in Aging Upload.</td></tr>`
+            }
+          </tbody>
+        </table>
+      </div>
+    </section>
+  `;
+}
+
+function bindDashboardQuickActions(root, refreshFn) {
+  root.querySelectorAll("[data-goto]").forEach((el) => {
+    el.addEventListener("click", () => switchView(el.dataset.goto));
+  });
+  root.querySelectorAll(".act-ai-esc").forEach((btn) => {
+    btn.addEventListener("click", () => openAiEscalationModal(JSON.parse(btn.dataset.claim)));
+  });
+  root.querySelectorAll(".act-ai-find").forEach((btn) => {
+    btn.addEventListener("click", () => openNewFindingModal(JSON.parse(btn.dataset.claim)));
+  });
+  root.querySelectorAll(".act-del-claim").forEach((btn) => {
+    btn.addEventListener("click", () => confirmAndDeleteClaims([btn.dataset.cid], refreshFn));
+  });
+}
+
+/* ==================== 1B. AI RECOMMENDATIONS TAB ==================== */
+async function renderAiRecommendations(root) {
+  const q = buildQuery(state.filters);
+  const data = await apiFetch(`/api/dashboard${q}`);
+  const ai = data.ai;
+  const ps = ai.portfolio_summary;
+  const canEdit = hasPerm("edit_claims");
+  const aboveTarget = ai.clients_above_target || [];
+
+  root.innerHTML = `
     <section class="ai-command-card">
       <div class="ai-banner-top">
         <div class="ai-title-row">
@@ -556,108 +677,44 @@ async function renderExecutiveDashboard(root) {
       </div>
     </section>
 
-    <!-- Charts Row -->
-    <section class="grid-2">
-      <div class="card">
-        <div class="card-header">
-          <div><h3 class="card-title">Aging Bucket Distribution</h3><div class="card-subtitle">90+ buckets highlighted in orange/red</div></div>
-        </div>
-        ${renderAgingBucketChart(data.aging_buckets)}
-      </div>
-      <div class="card">
-        <div class="card-header">
-          <div><h3 class="card-title">90+ AR % Trajectory vs. 5.0% Target</h3><div class="card-subtitle">6-month enterprise reduction trend</div></div>
-        </div>
-        ${renderTrendChart(data.monthly_trends)}
-      </div>
-    </section>
-
-    <!-- Breakdown Row -->
-    <section class="grid-2">
-      <div class="card">
-        <div class="card-header"><h3 class="card-title">Top Payers by 90+ AR Exposure</h3></div>
-        ${renderHorizontalBars(data.payer_breakdown, "payer", "ar_90_plus", "#4f46e5")}
-      </div>
-      <div class="card">
-        <div class="card-header"><h3 class="card-title">Top Denial / Status Codes in 90+ AR</h3></div>
-        ${renderHorizontalBars(data.status_breakdown, "status_code", "amount", "#e11d48")}
-      </div>
-    </section>
-
-    <!-- Top AI Next-Best-Action Claims Table -->
-    <section class="card">
+    <section class="card" style="margin-top:14px">
       <div class="card-header">
         <div>
-          <h3 class="card-title">&#10024; AI Next-Best-Action Workqueue (Top 10 Highest-Leverage Claims)</h3>
-          <div class="card-subtitle">Scored 0-100 by Balance, TFL Window, No-Touch Status &amp; Recovery Probability</div>
+          <h3 class="card-title">Clients Above 5.0% Target (${aboveTarget.length})</h3>
+          <div class="card-subtitle">Ranked by 90+ AR reduction gap required to reach client SLA target</div>
         </div>
-        <button class="btn btn-sm btn-outline" data-goto="high_dollar">View Full Queues &rarr;</button>
       </div>
       <div class="table-wrap">
         <table>
-          <thead>
-            <tr>
-              <th>AI Score</th><th>Visit/Claim #</th><th>MRN / Chart #</th><th>Client</th><th>Payer</th><th>Age</th>
-              <th>Balance</th><th>Status Code</th><th>AI Next Action</th><th>Est. Recovery</th><th>Quick Actions</th>
-            </tr>
-          </thead>
+          <thead><tr><th>Client Code</th><th>Total AR</th><th>90+ AR</th><th>90+ %</th><th>Gap to Target</th><th>No-Touch 90+</th><th>TFL Risk</th></tr></thead>
           <tbody>
             ${
-              ai.top_claim_recommendations.length
-                ? ai.top_claim_recommendations
-                    .slice(0, 10)
+              aboveTarget.length
+                ? aboveTarget
                     .map(
                       (c) => `
-              <tr>
-                <td><span class="badge ${c.ai_score >= 80 ? "badge-danger" : "badge-ai"} num">${c.ai_score}/100</span></td>
-                <td><strong>${escapeHtml(c.claim_id)}</strong><div style="font-size:11px;color:#64748b">${escapeHtml(c.ai_rationale)}</div></td>
-                <td class="num">${escapeHtml(c.mrn_chart || "—")}</td>
-                <td>${escapeHtml(c.client_name)}</td>
-                <td>${escapeHtml(c.payer)}</td>
-                <td class="num">${c.aging_days}d ${c.exceeding_tfl ? '<span class="badge badge-danger">TFL Past</span>' : c.nearing_tfl ? `<span class="badge badge-warn">${c.tfl_days_remaining}d TFL</span>` : ""}</td>
-                <td class="num"><strong>${fmtCurrency(c.claim_balance)}</strong></td>
-                <td><span class="badge badge-neutral">${escapeHtml(c.status_code)}</span></td>
-                <td><span class="badge badge-info">${escapeHtml(c.ai_action_code)}</span><div style="font-size:11px;color:#475569;max-width:240px">${escapeHtml(c.ai_recommendation)}</div></td>
-                <td class="num" style="color:#059669;font-weight:700">${fmtCurrency(c.ai_est_recovery)} <span style="font-size:11px;color:#64748b">(${c.ai_recovery_prob}%)</span></td>
-                <td>
-                  <div style="display:flex;gap:5px;flex-wrap:wrap">
-                    <button class="btn btn-sm btn-outline act-ai-esc" data-claim='${escapeHtml(JSON.stringify({ client_id: c.client_id, client_name: c.client_name, payer: c.payer, claim_id: c.claim_id, balance: c.claim_balance, status_code: c.status_code, tfl_days: c.tfl_days_remaining, nearing_tfl: c.nearing_tfl, exceeding_tfl: c.exceeding_tfl }))}'>AI Escalate</button>
-                    <button class="btn btn-sm btn-ghost act-ai-find" data-claim='${escapeHtml(JSON.stringify({ client_id: c.client_id, claim_id: c.claim_id, balance: c.claim_balance, status_code: c.status_code, payer: c.payer }))}'>+ Finding</button>
-                    ${canEdit ? `<button class="btn btn-sm btn-danger act-del-claim" data-cid="${escapeHtml(c.claim_id)}">Delete</button>` : ""}
-                  </div>
-                </td>
-              </tr>`
+                <tr>
+                  <td><strong>${escapeHtml(c.client_code)}</strong></td>
+                  <td class="num">${fmtCurrency(c.total_ar)}</td>
+                  <td class="num">${fmtCurrency(c.ar_90_plus)}</td>
+                  <td><span class="badge ${c.pct_90_plus > 7.5 ? "badge-danger" : "badge-warn"} num">${c.pct_90_plus}%</span></td>
+                  <td class="num"><strong>${fmtCurrency(c.gap_to_target)}</strong></td>
+                  <td class="num">${fmtCurrency(c.no_touch_90)}</td>
+                  <td class="num">${fmtCurrency(c.tfl_risk_ar)}</td>
+                </tr>`
                     )
                     .join("")
-                : `<tr><td colspan="11" style="text-align:center;color:#64748b;padding:24px">No claims uploaded yet. Create a client in Client Master and upload your first aging file in Aging Upload.</td></tr>`
+                : `<tr><td colspan="7" style="text-align:center;color:#059669;padding:16px">All clients in current filter are compliant (&le; 5.0% 90+ AR).</td></tr>`
             }
           </tbody>
         </table>
       </div>
     </section>
+
+    ${renderTopAiWorkqueueCard(ai.top_claim_recommendations, canEdit, 20, false)}
   `;
 
-  root.querySelectorAll("[data-goto]").forEach((el) => {
-    el.addEventListener("click", () => switchView(el.dataset.goto));
-  });
-  root.querySelectorAll(".act-ai-esc").forEach((btn) => {
-    btn.addEventListener("click", () => openAiEscalationModal(JSON.parse(btn.dataset.claim)));
-  });
-
-  document.getElementById("delete-selected-claims-btn")?.addEventListener("click", () => {
-    const ids = Array.from(root.querySelectorAll(".wq-chk:checked")).map((cb) => cb.value);
-    confirmAndDeleteClaims(ids, refreshFn);
-  });
-
-  root.querySelectorAll(".act-del-claim").forEach((btn) => {
-    btn.addEventListener("click", () => confirmAndDeleteClaims([btn.dataset.cid], refreshFn));
-  });
-  root.querySelectorAll(".act-ai-find").forEach((btn) => {
-    btn.addEventListener("click", () => openNewFindingModal(JSON.parse(btn.dataset.claim)));
-  });
-  root.querySelectorAll(".act-del-claim").forEach((btn) => {
-    btn.addEventListener("click", () => confirmAndDeleteClaims([btn.dataset.cid], () => renderExecutiveDashboard(root)));
-  });
+  bindDashboardQuickActions(root, () => renderAiRecommendations(root));
 }
 
 /* ==================== 2. LEADERSHIP DASHBOARD ==================== */

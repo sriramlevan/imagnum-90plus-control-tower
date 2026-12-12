@@ -7,6 +7,7 @@ import { escapeHtml } from "./api.js";
 
 export const SECTION_ORDER = [
   "dashboard",
+  "ai_recommendations",
   "leadership",
   "priority_queue",
   "top_payers",
@@ -85,10 +86,27 @@ export const SECTION_HELP = {
         formula: "COUNT(Actions) WHERE Status IN ('Open', 'In Progress')",
         details: "Counts SLA-tracked corrective tasks awaiting completion in Action Tracker.",
       },
+    ],
+  },
+
+  ai_recommendations: {
+    title: "AI Recommendations",
+    purpose: "Dedicated Path-to-5% Intelligence & Prioritized Interventions tab scoring open claims and highlighting exact recovery levers.",
+    logic: [
+      "Scores every open 90+, TFL-risk, or high-balance claim from 0–99 across Balance, Aging Days, TFL urgency, and No-Touch ('Yet to address') decay.",
+      "Simulates how much clearing the Top-25 AI-ranked interventions lowers 90+ AR % toward the <= 5.0% mission target.",
+      "Ranks clients above 5.0% by exact dollar gap and provides one-click action buttons to open TFL Rescue, No Touch, High Dollar, or Systemic RCA.",
+    ],
+    cards: [
       {
         name: "AI Path-to-5% Simulation Strip",
         formula: "Gap = MAX(0, Total 90+ AR - (Total AR x 0.05)); Projected % = ((Total 90+ AR - Top-25 Est. Recovery) / Total AR) x 100",
-        details: "Estimates how much clearing the top 25 AI-scored claims lowers the portfolio 90+ % toward <= 5.0%.",
+        details: "Estimates how much clearing the top 25 AI-scored claims lowers portfolio 90+ % toward <= 5.0%.",
+      },
+      {
+        name: "Prioritized Intervention Cards",
+        formula: "Groups Path to <5% Target, Timely Filing Risk, No-Touch Bottleneck, Systemic Denial Pattern, and High-Dollar Leverage",
+        details: "Each card quantifies exact AR dollar impact and jumps directly to the matching queue.",
       },
     ],
   },

@@ -333,7 +333,7 @@ async function loadFilterOptions() {
     });
   };
 
-  fillSelect("f-client_id", opts.clients, (c) => c.id, (c) => `${c.client_code} — ${c.client_name}`);
+  fillSelect("f-client_id", opts.clients, (c) => c.id, (c) => c.client_code);
   const cltFirst = document.getElementById("f-client_id")?.options?.[0];
   if (cltFirst) cltFirst.textContent = `All Clients (${opts.clients.length})`;
   fillSelect("f-payer", opts.payers, (x) => x, (x) => x);
@@ -1780,7 +1780,7 @@ async function renderAgingUpload(root) {
             </div>
             <select id="upload-client-id" class="input" required style="margin-top:4px">
               <option value="">-- Select a Client (Required) --</option>
-              ${(state.options?.clients || []).map((c) => `<option value="${c.id}" ${String(state.compareClientId || "") === String(c.id) ? "selected" : ""}>${escapeHtml(c.client_code)} — ${escapeHtml(c.client_name)}</option>`).join("")}
+              ${clientOptionsHtml(state.compareClientId || "")}
             </select>
           </div>
           <div class="dropzone" id="dropzone">
@@ -1824,7 +1824,7 @@ async function renderAgingUpload(root) {
           <select id="cmp-client-id" class="inline-select">
             ${
               (state.options?.clients || []).length
-                ? state.options.clients.map((c) => `<option value="${c.id}" ${Number(initialComp.client_id) === Number(c.id) ? "selected" : ""}>${escapeHtml(c.client_code)} — ${escapeHtml(c.client_name)}</option>`).join("")
+                ? clientOptionsHtml(initialComp.client_id || "")
                 : `<option value="">No clients yet — create a client first</option>`
             }
           </select>
@@ -2404,7 +2404,7 @@ async function renderUsers(root) {
                         : ""
                     }
                     ${(state.options?.clients || [])
-                      .map((c) => `<option value="${escapeHtml(c.client_code)}" ${u.assigned_clients === c.client_code ? "selected" : ""}>${escapeHtml(c.client_code)} — ${escapeHtml(c.client_name)}</option>`)
+                      .map((c) => `<option value="${escapeHtml(c.client_code)}" ${u.assigned_clients === c.client_code ? "selected" : ""}>${escapeHtml(c.client_code)}</option>`)
                       .join("")}
                   </select>
                 </td>
@@ -2518,7 +2518,7 @@ function openSectionHelpModal(viewKey) {
 
 function clientOptionsHtml(selectedId = "") {
   return (state.options?.clients || [])
-    .map((c) => `<option value="${c.id}" ${String(c.id) === String(selectedId) ? "selected" : ""}>${escapeHtml(c.client_code)} — ${escapeHtml(c.client_name)}</option>`)
+    .map((c) => `<option value="${c.id}" ${String(c.id) === String(selectedId) ? "selected" : ""}>${escapeHtml(c.client_code)}</option>`)
     .join("");
 }
 
@@ -2607,7 +2607,7 @@ async function openNewUserModal() {
                   (c) => `
                 <label class="multi-dd-item" data-search="${escapeHtml((c.client_code + " " + c.client_name).toLowerCase())}">
                   <input type="checkbox" value="${escapeHtml(c.client_code)}" class="usr-clt-chk" />
-                  <span>${escapeHtml(c.client_code)} — ${escapeHtml(c.client_name)}</span>
+                  <span>${escapeHtml(c.client_code)}</span>
                 </label>`
                 )
                 .join("")}

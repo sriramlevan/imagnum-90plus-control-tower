@@ -9,6 +9,7 @@ export const SECTION_ORDER = [
   "dashboard",
   "leadership",
   "priority_queue",
+  "top_payers",
   "high_dollar",
   "no_touch",
   "nearing_tfl",
@@ -132,6 +133,7 @@ export const SECTION_HELP = {
       "All 4 tabs calculate live claim counts and dollar balances from open claims matching Global Control Tower Filters.",
       "90+ Claims tab combines Aging Days > 90 (buckets 91-120, 121-180, and 180+).",
       "Inline edits to Worked By, Inv Status, or Action Code immediately save to the database, refresh monthly trends, and log to the Audit Trail.",
+      "Multi-Select Routing: check any group of claims (e.g., 10 claims sharing one issue) and click 'Move Selected Claims to Finding Management' to route them to a Team Leader. Routed claims display a 'Moved to Finding' badge across all workqueues.",
       "Marking a claim 'Resolved' removes it from active queues, Executive Dashboard, and Leadership Dashboard.",
     ],
     cards: [
@@ -154,6 +156,34 @@ export const SECTION_HELP = {
         name: "0-30 Aging Claims Tab Badge",
         formula: "COUNT & SUM(Claim Balance) WHERE Aging Bucket = '0-30'",
         details: "Freshly billed or recently denied claims in early intervention.",
+      },
+    ],
+  },
+
+  top_payers: {
+    title: "Top 10 Insurance Claims",
+    purpose: "Bucket-wise ranking of the Top 10 insurance payers by highest total Claim Balance ($) with interactive payer claim drilldown and Finding Management routing.",
+    logic: [
+      "Segments active claims across All Buckets, 90+, 61-90, 31-60, and 0-30 bucket tabs.",
+      "Within the chosen bucket and filters, groups open claims by Payer and ranks the Top 10 Insurance Payers by SUM(Claim Balance) DESC.",
+      "Clicking any Top-10 payer row filters the claims grid below to that payer sorted by Claim Balance DESC.",
+      "Supports multi-select checkboxes and 'Move Selected Claims to Finding Management' to assign systemic payer issues directly to a Team Leader.",
+    ],
+    cards: [
+      {
+        name: "Top 10 Payer Ranking & Share %",
+        formula: "Rank ORDER BY SUM(Claim Balance) DESC LIMIT 10; Share % = (Payer Balance / Bucket Total Balance) x 100",
+        details: "Shows which 10 insurance companies drive the largest dollar exposure in each aging bucket.",
+      },
+      {
+        name: "Bucket Tabs (All, 90+, 61-90, 31-60, 0-30)",
+        formula: "COUNT & SUM(Claim Balance) per aging bucket matching active filters",
+        details: "Click any bucket tab to recalculate Top 10 payers strictly for that aging tier.",
+      },
+      {
+        name: "Yet to Address & TFL Risk Columns",
+        formula: "Yet to Address = COUNT(Status Code = 'Yet to address'); TFL Risk = COUNT(Nearing OR Exceeding TFL)",
+        details: "Highlights unworked exposure and timely filing risk inside each Top-10 insurance payer.",
       },
     ],
   },
@@ -248,17 +278,28 @@ export const SECTION_HELP = {
 
   findings: {
     title: "Findings Management",
-    purpose: "Governance register tracking systemic payer bottlenecks, audit exceptions, and claim-level root findings.",
+    purpose: "Team Leader governance register for multi-claim issues routed from Priority Workqueues, AI copy-paste email generation, and 7-day weekly reminder tracking.",
     logic: [
-      "Tracks each finding with Client, optional Visit/Claim # reference, Category, Severity, AR Impact ($), Owner, and Status.",
-      "Can be created manually (+ New Finding) or directly from AI Top-10 rows on the Executive Dashboard.",
-      "Every creation or status change logs to the immutable Audit Trail and updates the Executive Dashboard 'Open Findings' KPI.",
+      "Routed batches (e.g., 10 claims moved together from a workqueue) are linked under one Finding with Combined AR Impact ($) and an assigned Team Leader.",
+      "Multi-Select AI Email (No Auto-Send): check one or more Findings and click 'Generate AI Email' to create an editable Subject & Body ready to copy-paste into Outlook/Gmail.",
+      "7-Day Weekly Reminder Cadence: once Email Triggered Date is saved, weekly reminders trigger at 7-day intervals: Week 1 (7d+) = 1st Reminder, Week 2 (14d+) = 2nd Reminder, Week 3 (21d+) = 3rd Reminder, Week 4+ (28d+) = >3rd Reminder.",
+      "Clicking 'Mark Completed' updates Status to Completed, stops future weekly reminders, removes the active 'Moved to Finding' tag in workqueues, and drops the count from Executive Dashboard Open Findings.",
     ],
     cards: [
       {
-        name: "Findings Table Metrics",
-        formula: "Executive Open Findings KPI = COUNT(Findings WHERE Status IN ('Open', 'In Progress', 'Escalated'))",
-        details: "AR Impact ($) records the dollar exposure linked to each finding; Resolved findings drop from Open Findings count.",
+        name: "Stage Filter Pills (Initial / 1st / 2nd / 3rd / >3rd / Completed)",
+        formula: "Days Elapsed = Today - Email Triggered Date; Reminder Due WHEN Days Elapsed >= 7 x (Reminder Count + 1)",
+        details: "Separates Pending Initial Email, due 1st/2nd/3rd/>3rd weekly reminders, and Completed findings.",
+      },
+      {
+        name: "Linked Claims & Combined AR Impact",
+        formula: "AR Impact ($) = SUM(Claim Balance) across all Visit/Claim # items linked in finding_claims",
+        details: "Click the Claims badge on any Finding row to view the full list of linked claims.",
+      },
+      {
+        name: "Open Findings KPI (Executive Dashboard)",
+        formula: "COUNT(Findings WHERE Status IN ('Open', 'In Progress', 'Escalated'))",
+        details: "Completed and Resolved findings are automatically excluded from Open Findings.",
       },
     ],
   },
@@ -330,16 +371,17 @@ export const SECTION_HELP = {
 
   escalations: {
     title: "Email Escalation Repository",
-    purpose: "Centralized repository of Level 1/2/3 payer and client escalations with AI-drafted outreach templates and SLA due dates.",
+    purpose: "Central tracker for all generated AI emails across Claim Escalations and Findings Management (Initial + 1st / 2nd / 3rd / >3rd Weekly Reminders).",
     logic: [
-      "Clicking Escalate on any claim pre-populates payer-aware AI escalation language referencing Visit/Claim #, Balance, Status Code, and TFL urgency.",
-      "Tracks Recipient Email, Escalation Level, AR at Risk ($), SLA Due Date, and Status (Sent, Awaiting Response, Escalated, Resolved).",
+      "Every AI-generated copy-paste email saved in Findings Management (Initial Notice, 1st, 2nd, 3rd, and >3rd Reminders) automatically logs an audit-tracked record here alongside Claim Escalations.",
+      "No emails are auto-sent via SMTP: use 'View / Copy' to copy Subject & Body into your email client, then update Status (Logged, Sent, Awaiting Response, Escalated, Resolved, Completed).",
+      "SLA Due tracks the 7-day next reminder due date for Finding outreach or payer follow-up SLA.",
     ],
     cards: [
       {
-        name: "Escalation Log Metrics",
-        formula: "Tracks AR at Risk ($) and SLA Due Date per tracked escalation notice",
-        details: "Full email subject, recipient, and body remain archived for payer JOC calls and audits.",
+        name: "Unified Email Tracking Columns",
+        formula: "Logs Ref/Findings, Client, Payer, Stage/Level, AR at Risk ($), Recipient/Team Leader, and Next/SLA Due",
+        details: "Full subject and body remain archived for Audit Trail and one-click re-copying.",
       },
     ],
   },

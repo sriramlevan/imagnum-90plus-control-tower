@@ -12,6 +12,10 @@ export const state = {
   options: null,
   currentView: "dashboard",
   pqTab: "90+",
+  topPayerTab: "ALL",
+  selectedTopPayer: "",
+  hideMovedFindings: false,
+  findingFilterStage: "all",
   queueBucketTab: { no_touch: "ALL", high_dollar: "ALL" },
 };
 

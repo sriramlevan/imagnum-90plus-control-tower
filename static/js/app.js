@@ -25,6 +25,7 @@ const VIEW_META = {
   dashboard: ["Executive Dashboard", "Real-time multi-client 90+ AR command & AI path-to-5% intelligence"],
   leadership: ["Leadership Dashboard", "100+ client portfolio compliance matrix & Operations Manager scorecards"],
   priority_queue: ["Priority Work Queue", "Segmented claim workqueues across 90+, 31-60, 61-90, and 0-30 aging buckets"],
+  top_payers: ["Top 10 Insurance Claims", "Top 10 higher-dollar insurance payers segmented by aging bucket"],
   high_dollar: ["High Dollar Inventory", "Prioritized high-balance claims with AI recovery probability & next-best-action"],
   no_touch: ["No Touch Inventory", "Unworked & unassigned aged claims with bulk triage & auto-routing"],
   nearing_tfl: ["TFL Exceeded and Nearing TFL Dashboard", "Timely Filing Limit exceeded & countdown radar & one-click payer escalation"],
@@ -308,7 +309,7 @@ function switchView(view) {
   const [title, sub] = VIEW_META[view] || ["Control Tower", ""];
   document.getElementById("page-title").textContent = title;
   document.getElementById("page-subtitle").textContent = sub;
-  const showFilterBar = ["dashboard", "priority_queue", "high_dollar", "no_touch", "nearing_tfl"].includes(view);
+  const showFilterBar = ["dashboard", "priority_queue", "top_payers", "high_dollar", "no_touch", "nearing_tfl"].includes(view);
   document.getElementById("global-filter-bar").classList.toggle("hidden", !showFilterBar);
   renderCurrentView();
 }
@@ -326,6 +327,9 @@ async function renderCurrentView() {
         break;
       case "priority_queue":
         await renderPriorityWorkQueue(root);
+        break;
+      case "top_payers":
+        await renderTopPayerQueue(root);
         break;
       case "high_dollar":
         await renderClaimsQueue(root, "high_dollar", "High Dollar Claims Inventory");
@@ -695,11 +699,171 @@ async function renderLeadershipDashboard(root) {
   document.getElementById("lead-tier").addEventListener("change", renderRows);
 }
 
+/* ==================== SHARED WORKQUEUE TABLE & FINDING ROUTING ==================== */
+function renderWorkqueueToolbar() {
+  const canFind = hasPerm("manage_findings");
+  return `
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin:10px 0 8px;padding:8px 12px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:10px">
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+        ${
+          canFind
+            ? `<button type="button" class="btn btn-sm btn-ai" id="move-to-finding-btn">&#9873; Move Selected Claims to Finding Management</button>`
+            : ""
+        }
+        <span id="wq-selected-summary" style="font-size:12px;color:#475569">Select claims to route together under one Finding &amp; Team Leader</span>
+      </div>
+      <label style="display:flex;align-items:center;gap:6px;font-size:12px;color:#475569;cursor:pointer">
+        <input type="checkbox" id="toggle-hide-moved" ${state.hideMovedFindings ? "checked" : ""}/>
+        Hide claims already moved to Finding Management
+      </label>
+    </div>
+  `;
+}
+
+function renderWorkqueueTable(claims, canEdit, emptyMessage) {
+  return `
+    <div class="table-wrap" style="margin-top:8px">
+      <table>
+        <thead>
+          <tr>
+            <th><input type="checkbox" id="chk-all-wq" title="Select all claims"/></th>
+            <th>AI Score</th><th>Visit/Claim #</th><th>MRN / Chart #</th><th>Client</th><th>Payer</th><th>Age / Bucket</th>
+            <th>Balance</th><th>TFL Window</th><th>Worked By</th><th>Inv Status</th><th>Status Code</th><th>Action Code</th><th>AI Recommendation</th><th>Tools</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${
+            claims.length
+              ? claims
+                  .map(
+                    (c) => `
+            <tr style="${c.moved_to_finding ? "background:#faf5ff;" : ""}">
+              <td><input type="checkbox" class="wq-chk" value="${escapeHtml(c.claim_id)}"/></td>
+              <td><span class="badge ${c.ai_score >= 80 ? "badge-danger" : "badge-ai"} num">${c.ai_score}</span></td>
+              <td>
+                <strong>${escapeHtml(c.claim_id)}</strong>
+                ${
+                  c.moved_to_finding && c.finding_codes?.length
+                    ? `<div style="margin-top:3px"><span class="badge badge-ai" title="Routed to Finding Management">Moved to Finding (${escapeHtml(c.finding_codes.join(", "))})</span></div>`
+                    : ""
+                }
+              </td>
+              <td class="num">${escapeHtml(c.mrn_chart || "—")}</td>
+              <td>${escapeHtml(c.client_name)}</td>
+              <td>${escapeHtml(c.payer)}</td>
+              <td class="num">${c.aging_days}d <span class="badge badge-neutral">${escapeHtml(c.aging_bucket)}</span></td>
+              <td class="num"><strong>${fmtCurrency(c.claim_balance)}</strong></td>
+              <td>${
+                c.exceeding_tfl
+                  ? `<span class="badge badge-danger">${escapeHtml(c.tfl_status || "TFL Exceeded")} (${Math.abs(c.tfl_days_remaining)}d)</span>`
+                  : c.nearing_tfl
+                  ? `<span class="badge badge-warn">${escapeHtml(c.tfl_status || "Nearing TFL")} (${c.tfl_days_remaining}d left)</span>`
+                  : `<span class="badge badge-neutral">${c.tfl_days_remaining}d left</span>`
+              }<div style="font-size:10.5px;color:#64748b">Limit: ${c.tfl_limit || 180}d</div></td>
+              <td>
+                <select class="inline-select clm-edit" data-cid="${escapeHtml(c.claim_id)}" data-field="worked_by" ${!canEdit ? "disabled" : ""}>
+                  <option value="">Unassigned</option>
+                  ${(state.options?.worked_by_options || [])
+                    .map((w) => `<option value="${escapeHtml(w)}" ${c.worked_by === w ? "selected" : ""}>${escapeHtml(w)}</option>`)
+                    .join("")}
+                </select>
+              </td>
+              <td>
+                <select class="inline-select clm-edit" data-cid="${escapeHtml(c.claim_id)}" data-field="inventory_status" ${!canEdit ? "disabled" : ""}>
+                  ${(state.options?.inventory_statuses || [])
+                    .map((s) => `<option value="${s}" ${c.inventory_status === s ? "selected" : ""}>${s}</option>`)
+                    .join("")}
+                </select>
+              </td>
+              <td>
+                <select class="inline-select clm-edit" data-cid="${escapeHtml(c.claim_id)}" data-field="status_code" ${!canEdit ? "disabled" : ""}>
+                  ${(state.options?.status_codes || [])
+                    .map((sc) => `<option value="${escapeHtml(sc)}" ${c.status_code === sc ? "selected" : ""}>${escapeHtml(sc)}</option>`)
+                    .join("")}
+                </select>
+              </td>
+              <td>
+                <select class="inline-select clm-edit" data-cid="${escapeHtml(c.claim_id)}" data-field="action_code" ${!canEdit ? "disabled" : ""}>
+                  ${(state.options?.action_codes || [])
+                    .map((a) => `<option value="${a}" ${c.action_code === a ? "selected" : ""}>${a}</option>`)
+                    .join("")}
+                </select>
+              </td>
+              <td style="max-width:220px;font-size:11.5px;color:#334155"><strong>${escapeHtml(c.ai_action_code)}:</strong> ${escapeHtml(c.ai_recommendation)}</td>
+              <td>
+                <button class="btn btn-sm btn-outline act-ai-esc" data-claim='${escapeHtml(JSON.stringify({ client_id: c.client_id, client_name: c.client_name, payer: c.payer, claim_id: c.claim_id, balance: c.claim_balance, status_code: c.status_code, tfl_days: c.tfl_days_remaining, nearing_tfl: c.nearing_tfl, exceeding_tfl: c.exceeding_tfl }))}'>Escalate</button>
+              </td>
+            </tr>`
+                  )
+                  .join("")
+              : `<tr><td colspan="15" style="text-align:center;color:#64748b;padding:24px">${escapeHtml(emptyMessage)}</td></tr>`
+          }
+        </tbody>
+      </table>
+    </div>
+  `;
+}
+
+function bindWorkqueueEvents(root, claims, refreshFn) {
+  const claimMap = Object.fromEntries(claims.map((c) => [c.claim_id, c]));
+  const chkAll = document.getElementById("chk-all-wq");
+  const updateSummary = () => {
+    const ids = Array.from(root.querySelectorAll(".wq-chk:checked")).map((cb) => cb.value);
+    const sumEl = document.getElementById("wq-selected-summary");
+    if (!sumEl) return;
+    if (!ids.length) {
+      sumEl.textContent = "Select claims to route together under one Finding & Team Leader";
+    } else {
+      const bal = ids.reduce((s, id) => s + Number(claimMap[id]?.claim_balance || 0), 0);
+      sumEl.innerHTML = `<strong>${ids.length} claim(s) selected</strong> (${fmtCurrency(bal)} total balance)`;
+    }
+  };
+  chkAll?.addEventListener("change", () => {
+    root.querySelectorAll(".wq-chk").forEach((cb) => (cb.checked = chkAll.checked));
+    updateSummary();
+  });
+  root.querySelectorAll(".wq-chk").forEach((cb) => cb.addEventListener("change", updateSummary));
+
+  document.getElementById("toggle-hide-moved")?.addEventListener("change", (e) => {
+    state.hideMovedFindings = Boolean(e.target.checked);
+    refreshFn();
+  });
+
+  document.getElementById("move-to-finding-btn")?.addEventListener("click", () => {
+    const ids = Array.from(root.querySelectorAll(".wq-chk:checked")).map((cb) => cb.value);
+    if (!ids.length) return showToast("Select at least one claim to move to Finding Management", "error");
+    const selectedClaims = ids.map((id) => claimMap[id]).filter(Boolean);
+    openMoveToFindingModal(selectedClaims, refreshFn);
+  });
+
+  root.querySelectorAll(".clm-edit").forEach((sel) => {
+    sel.addEventListener("change", async () => {
+      try {
+        await apiFetch(`/api/claims/${encodeURIComponent(sel.dataset.cid)}`, {
+          method: "PATCH",
+          body: { [sel.dataset.field]: sel.value },
+        });
+        showToast(`Updated ${sel.dataset.cid}`, "success");
+        if (["inventory_status", "worked_by", "status_code"].includes(sel.dataset.field)) {
+          refreshFn();
+        }
+      } catch (err) {
+        showToast(err.message, "error");
+      }
+    });
+  });
+
+  root.querySelectorAll(".act-ai-esc").forEach((btn) => {
+    btn.addEventListener("click", () => openAiEscalationModal(JSON.parse(btn.dataset.claim)));
+  });
+}
+
 /* ==================== 2B. PRIORITY WORK QUEUE (4 BUCKET TABS) ==================== */
 async function renderPriorityWorkQueue(root) {
-  const countsQuery = buildQuery(state.filters);
+  const extraHide = state.hideMovedFindings ? "1" : "";
+  const countsQuery = buildQuery({ ...state.filters, hide_moved_findings: extraHide });
   const tabKey = state.pqTab || "90+";
-  const qClaims = buildQuery({ ...state.filters, aging_bucket: tabKey, sort: "claim_balance", page_size: 80 });
+  const qClaims = buildQuery({ ...state.filters, aging_bucket: tabKey, hide_moved_findings: extraHide, sort: "claim_balance", page_size: 80 });
   const [countsData, claimsData] = await Promise.all([
     apiFetch(`/api/claims/bucket-counts${countsQuery}`),
     apiFetch(`/api/claims${qClaims}`),
@@ -735,69 +899,8 @@ async function renderPriorityWorkQueue(root) {
           })
           .join("")}
       </div>
-      <div class="table-wrap">
-        <table>
-          <thead>
-            <tr>
-              <th>AI Score</th><th>Visit/Claim #</th><th>MRN / Chart #</th><th>Client</th><th>Payer</th><th>Age / Bucket</th>
-              <th>Balance</th><th>TFL Window</th><th>Worked By</th><th>Inv Status</th><th>Action Code</th><th>AI Next Action</th><th>Tools</th>
-            </tr>
-          </thead>
-          <tbody>
-            ${
-              claims.length
-                ? claims
-                    .map(
-                      (c) => `
-                  <tr>
-                    <td><span class="badge ${c.ai_score >= 80 ? "badge-danger" : "badge-ai"} num">${c.ai_score}</span></td>
-                    <td><strong>${escapeHtml(c.claim_id)}</strong><div style="font-size:11px;color:#64748b">${escapeHtml(c.status_code)}</div></td>
-                    <td class="num">${escapeHtml(c.mrn_chart || "—")}</td>
-                    <td>${escapeHtml(c.client_name)}</td>
-                    <td>${escapeHtml(c.payer)}</td>
-                    <td class="num">${c.aging_days}d <span class="badge badge-neutral">${escapeHtml(c.aging_bucket)}</span></td>
-                    <td class="num"><strong>${fmtCurrency(c.claim_balance)}</strong></td>
-                    <td>${
-                      c.exceeding_tfl
-                        ? `<span class="badge badge-danger">${escapeHtml(c.tfl_status || "TFL Exceeded")} (${Math.abs(c.tfl_days_remaining)}d)</span>`
-                        : c.nearing_tfl
-                        ? `<span class="badge badge-warn">${escapeHtml(c.tfl_status || "Nearing TFL")} (${c.tfl_days_remaining}d left)</span>`
-                        : `<span class="badge badge-neutral">${c.tfl_days_remaining}d left</span>`
-                    }<div style="font-size:10.5px;color:#64748b">Limit: ${c.tfl_limit || 180}d</div></td>
-                    <td>
-                      <select class="inline-select clm-edit" data-cid="${escapeHtml(c.claim_id)}" data-field="worked_by" ${!canEdit ? "disabled" : ""}>
-                        <option value="">Unassigned</option>
-                        ${(state.options?.worked_by_options || [])
-                          .map((w) => `<option value="${escapeHtml(w)}" ${c.worked_by === w ? "selected" : ""}>${escapeHtml(w)}</option>`)
-                          .join("")}
-                      </select>
-                    </td>
-                    <td>
-                      <select class="inline-select clm-edit" data-cid="${escapeHtml(c.claim_id)}" data-field="inventory_status" ${!canEdit ? "disabled" : ""}>
-                        ${(state.options?.inventory_statuses || [])
-                          .map((s) => `<option value="${s}" ${c.inventory_status === s ? "selected" : ""}>${s}</option>`)
-                          .join("")}
-                      </select>
-                    </td>
-                    <td>
-                      <select class="inline-select clm-edit" data-cid="${escapeHtml(c.claim_id)}" data-field="action_code" ${!canEdit ? "disabled" : ""}>
-                        ${(state.options?.action_codes || [])
-                          .map((a) => `<option value="${a}" ${c.action_code === a ? "selected" : ""}>${a}</option>`)
-                          .join("")}
-                      </select>
-                    </td>
-                    <td style="max-width:220px;font-size:11.5px;color:#334155"><strong>${escapeHtml(c.ai_action_code)}:</strong> ${escapeHtml(c.ai_recommendation)}</td>
-                    <td>
-                      <button class="btn btn-sm btn-outline act-ai-esc" data-claim='${escapeHtml(JSON.stringify({ client_id: c.client_id, client_name: c.client_name, payer: c.payer, claim_id: c.claim_id, balance: c.claim_balance, status_code: c.status_code, tfl_days: c.tfl_days_remaining, nearing_tfl: c.nearing_tfl, exceeding_tfl: c.exceeding_tfl }))}'>Escalate</button>
-                    </td>
-                  </tr>`
-                    )
-                    .join("")
-                : `<tr><td colspan="13" style="text-align:center;color:#64748b;padding:24px">No claims in ${escapeHtml(tabKey)} bucket matching current filters.</td></tr>`
-            }
-          </tbody>
-        </table>
-      </div>
+      ${renderWorkqueueToolbar()}
+      ${renderWorkqueueTable(claims, canEdit, `No claims in ${tabKey} bucket matching current filters.`)}
     </div>
   `;
 
@@ -807,36 +910,129 @@ async function renderPriorityWorkQueue(root) {
       renderPriorityWorkQueue(root);
     });
   });
-  root.querySelectorAll(".tfl-filter-card").forEach((card) => {
-    card.addEventListener("click", () => {
-      state.tflSubFilter = state.tflSubFilter === card.dataset.tflq ? "" : card.dataset.tflq;
-      renderClaimsQueue(root, queueType, heading);
-    });
-  });
-  document.getElementById("clear-tfl-sub")?.addEventListener("click", () => {
-    state.tflSubFilter = "";
-    renderClaimsQueue(root, queueType, heading);
-  });
+  bindWorkqueueEvents(root, claims, () => renderPriorityWorkQueue(root));
+}
 
-  root.querySelectorAll(".clm-edit").forEach((sel) => {
-    sel.addEventListener("change", async () => {
-      try {
-        await apiFetch(`/api/claims/${encodeURIComponent(sel.dataset.cid)}`, {
-          method: "PATCH",
-          body: { [sel.dataset.field]: sel.value },
-        });
-        showToast(`Updated ${sel.dataset.cid}`, "success");
-        if (sel.dataset.field === "inventory_status" || sel.dataset.field === "worked_by") {
-          renderPriorityWorkQueue(root);
+/* ==================== 2C. TOP 10 INSURANCE CLAIMS (BUCKET-WISE BY HIGHER DOLLAR VALUE) ==================== */
+async function renderTopPayerQueue(root) {
+  const extraHide = state.hideMovedFindings ? "1" : "";
+  const bucketTab = state.topPayerTab || "ALL";
+  const baseFilter = { ...state.filters, hide_moved_findings: extraHide };
+  if (bucketTab !== "ALL") baseFilter.aging_bucket = bucketTab;
+
+  const claimsFilter = { ...baseFilter, queue: "top_payers", sort: "claim_balance", page_size: 80 };
+  if (state.selectedTopPayer) claimsFilter.payer = state.selectedTopPayer;
+
+  const [countsData, topPayerRes, claimsData] = await Promise.all([
+    apiFetch(`/api/claims/bucket-counts${buildQuery({ ...state.filters, hide_moved_findings: extraHide })}`),
+    apiFetch(`/api/claims/top-payers${buildQuery(baseFilter)}`),
+    apiFetch(`/api/claims${buildQuery(claimsFilter)}`),
+  ]);
+
+  const bmap = countsData.buckets || {};
+  const allCnt = Object.values(bmap).reduce((s, x) => s + Number(x.count || 0), 0);
+  const allBal = Object.values(bmap).reduce((s, x) => s + Number(x.balance || 0), 0);
+  const topPayers = topPayerRes.top_payers || [];
+  const claims = claimsData.claims || [];
+  const canEdit = hasPerm("edit_claims");
+
+  const tabs = [
+    { key: "ALL", label: "All Buckets", badgeClass: "badge-ai", info: { count: allCnt, balance: allBal } },
+    { key: "90+", label: "90+ Claims", badgeClass: "badge-danger", info: bmap["90+"] || { count: 0, balance: 0 } },
+    { key: "61-90", label: "61-90 Claims", badgeClass: "badge-warn", info: bmap["61-90"] || { count: 0, balance: 0 } },
+    { key: "31-60", label: "31-60 Claims", badgeClass: "badge-info", info: bmap["31-60"] || { count: 0, balance: 0 } },
+    { key: "0-30", label: "0-30 Aging Claims", badgeClass: "badge-success", info: bmap["0-30"] || { count: 0, balance: 0 } },
+  ];
+
+  root.innerHTML = `
+    <div class="card">
+      <div class="card-header">
+        <div>
+          <h3 class="card-title">Top 10 Insurance Claims &mdash; Higher Dollar Value (Bucket-Wise)</h3>
+          <div class="card-subtitle">Top 10 insurance payers ranked by highest Claim Balance ($) within the selected bucket. Click any payer row to filter its claims below.</div>
+        </div>
+        ${
+          state.selectedTopPayer
+            ? `<button type="button" class="btn btn-sm btn-outline" id="clear-top-payer-btn">Showing: ${escapeHtml(state.selectedTopPayer)} &bull; Show All Top 10</button>`
+            : ""
         }
-      } catch (err) {
-        showToast(err.message, "error");
-      }
+      </div>
+
+      <div class="tab-bar" style="margin-bottom:12px">
+        ${tabs
+          .map(
+            (t) => `
+          <button class="tab-btn ${bucketTab === t.key ? "active" : ""}" data-tptab="${t.key}">
+            <span>${t.label}</span>
+            <span class="badge ${t.badgeClass} num">${t.info.count} &bull; ${fmtCompactCurrency(t.info.balance)}</span>
+          </button>`
+          )
+          .join("")}
+      </div>
+
+      <div class="table-wrap" style="margin-bottom:14px">
+        <table>
+          <thead>
+            <tr>
+              <th>Rank</th><th>Insurance Payer</th><th>Open Claims</th><th>Total Balance ($)</th>
+              <th>% Share of Bucket</th><th>Avg Aging</th><th>Yet to Address</th><th>TFL Risk Claims</th><th>Action</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${
+              topPayers.length
+                ? topPayers
+                    .map(
+                      (p) => `
+              <tr class="tp-payer-row" data-payer="${escapeHtml(p.payer)}" style="cursor:pointer;${state.selectedTopPayer === p.payer ? "background:#eef2ff;outline:2px solid #4f46e5;" : ""}">
+                <td><span class="badge ${p.rank <= 3 ? "badge-danger" : "badge-ai"} num">#${p.rank}</span></td>
+                <td><strong>${escapeHtml(p.payer)}</strong></td>
+                <td class="num">${p.claim_count}</td>
+                <td class="num"><strong>${fmtCurrency(p.total_balance)}</strong></td>
+                <td class="num">${p.share_pct}%</td>
+                <td class="num">${p.avg_aging_days}d</td>
+                <td class="num"><span class="badge badge-warn">${p.yet_to_address_count}</span></td>
+                <td class="num"><span class="badge ${p.tfl_risk_count > 0 ? "badge-danger" : "badge-neutral"}">${p.tfl_risk_count}</span></td>
+                <td><button type="button" class="btn btn-sm btn-outline">${state.selectedTopPayer === p.payer ? "Selected" : "View Claims"}</button></td>
+              </tr>`
+                    )
+                    .join("")
+                : `<tr><td colspan="9" style="text-align:center;color:#64748b;padding:20px">No insurance claims found for the active bucket and filters.</td></tr>`
+            }
+          </tbody>
+        </table>
+      </div>
+
+      ${renderWorkqueueToolbar()}
+      ${renderWorkqueueTable(
+        claims,
+        canEdit,
+        state.selectedTopPayer
+          ? `No claims for ${state.selectedTopPayer} in ${bucketTab} bucket.`
+          : `No claims across Top 10 payers in ${bucketTab} bucket.`
+      )}
+    </div>
+  `;
+
+  root.querySelectorAll("[data-tptab]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.topPayerTab = btn.dataset.tptab;
+      state.selectedTopPayer = "";
+      renderTopPayerQueue(root);
     });
   });
-  root.querySelectorAll(".act-ai-esc").forEach((btn) => {
-    btn.addEventListener("click", () => openAiEscalationModal(JSON.parse(btn.dataset.claim)));
+  root.querySelectorAll(".tp-payer-row").forEach((row) => {
+    row.addEventListener("click", () => {
+      const pName = row.dataset.payer;
+      state.selectedTopPayer = state.selectedTopPayer === pName ? "" : pName;
+      renderTopPayerQueue(root);
+    });
   });
+  document.getElementById("clear-top-payer-btn")?.addEventListener("click", () => {
+    state.selectedTopPayer = "";
+    renderTopPayerQueue(root);
+  });
+  bindWorkqueueEvents(root, claims, () => renderTopPayerQueue(root));
 }
 
 /* ==================== 3, 4, 5. CLAIMS WORKQUEUES (HIGH DOLLAR / NO TOUCH / TFL) ==================== */
@@ -845,16 +1041,17 @@ async function renderClaimsQueue(root, queueType, heading) {
   const isBucketedQueue = queueType === "no_touch" || queueType === "high_dollar";
   const bucketTab = isBucketedQueue ? state.queueBucketTab?.[queueType] || "ALL" : "";
   const activeQueue = queueType === "tfl_all" && state.tflSubFilter ? state.tflSubFilter : queueType;
-  const claimParams = { ...state.filters, queue: activeQueue, sort, page_size: 60 };
+  const extraHide = state.hideMovedFindings ? "1" : "";
+  const claimParams = { ...state.filters, queue: activeQueue, hide_moved_findings: extraHide, sort, page_size: 60 };
   if (isBucketedQueue && bucketTab && bucketTab !== "ALL") {
     claimParams.aging_bucket = bucketTab;
   }
   const q = buildQuery(claimParams);
   const reqs = [apiFetch(`/api/claims${q}`)];
   if (queueType === "tfl_all") {
-    reqs.push(apiFetch(`/api/claims/tfl-summary${buildQuery(state.filters)}`));
+    reqs.push(apiFetch(`/api/claims/tfl-summary${buildQuery({ ...state.filters, hide_moved_findings: extraHide })}`));
   } else if (isBucketedQueue) {
-    reqs.push(apiFetch(`/api/claims/bucket-counts${buildQuery({ ...state.filters, queue: queueType })}`));
+    reqs.push(apiFetch(`/api/claims/bucket-counts${buildQuery({ ...state.filters, queue: queueType, hide_moved_findings: extraHide })}`));
   }
   const [data, secondaryRes] = await Promise.all(reqs);
   const claims = data.claims || [];
@@ -920,7 +1117,7 @@ async function renderClaimsQueue(root, queueType, heading) {
   const bulkBar =
     queueType === "no_touch" && canEdit
       ? `
-    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;background:#fffbeb;border:1px solid #fde68a;padding:10px 14px;border-radius:10px">
+    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;background:#fffbeb;border:1px solid #fde68a;padding:10px 14px;border-radius:10px;margin-bottom:8px">
       <strong style="font-size:12.5px;color:#92400e">Bulk Assign Selected No-Touch Claims:</strong>
       <select id="bulk-collector" class="inline-select">
         ${(state.options?.worked_by_options?.length ? state.options.worked_by_options : [state.actor])
@@ -950,78 +1147,8 @@ async function renderClaimsQueue(root, queueType, heading) {
       ${tflCards}
       ${bucketBar}
       ${bulkBar}
-      <div class="table-wrap" style="margin-top:10px">
-        <table>
-          <thead>
-            <tr>
-              ${queueType === "no_touch" ? '<th><input type="checkbox" id="chk-all-nt"/></th>' : ""}
-              <th>AI Score</th><th>Visit/Claim #</th><th>MRN / Chart #</th><th>Client</th><th>Payer</th><th>Age / Bucket</th>
-              <th>Balance</th><th>TFL Window</th><th>Worked By</th><th>Inv Status</th><th>Status Code</th><th>Action Code</th><th>AI Recommendation</th><th>Tools</th>
-            </tr>
-          </thead>
-          <tbody>
-            ${
-              claims.length
-                ? claims
-                    .map(
-                      (c) => `
-              <tr>
-                ${queueType === "no_touch" ? `<td><input type="checkbox" class="nt-chk" value="${escapeHtml(c.claim_id)}"/></td>` : ""}
-                <td><span class="badge ${c.ai_score >= 80 ? "badge-danger" : "badge-ai"} num">${c.ai_score}</span></td>
-                <td><strong>${escapeHtml(c.claim_id)}</strong><div style="font-size:11px;color:#64748b">${escapeHtml(c.status_code)}</div></td>
-                <td class="num">${escapeHtml(c.mrn_chart || "—")}</td>
-                <td>${escapeHtml(c.client_name)}</td>
-                <td>${escapeHtml(c.payer)}</td>
-                <td class="num">${c.aging_days}d <span class="badge badge-neutral">${escapeHtml(c.aging_bucket)}</span></td>
-                <td class="num"><strong>${fmtCurrency(c.claim_balance)}</strong></td>
-                <td>${
-                  c.exceeding_tfl
-                    ? `<span class="badge badge-danger">${escapeHtml(c.tfl_status || "TFL Exceeded")} (${Math.abs(c.tfl_days_remaining)}d)</span>`
-                    : c.nearing_tfl
-                    ? `<span class="badge badge-warn">${escapeHtml(c.tfl_status || "Nearing TFL")} (${c.tfl_days_remaining}d left)</span>`
-                    : `<span class="badge badge-neutral">${c.tfl_days_remaining}d left</span>`
-                }<div style="font-size:10.5px;color:#64748b">Limit: ${c.tfl_limit || 180}d</div></td>
-                <td>
-                  <select class="inline-select clm-edit" data-cid="${escapeHtml(c.claim_id)}" data-field="worked_by" ${!canEdit ? "disabled" : ""}>
-                    <option value="">Unassigned</option>
-                    ${(state.options?.worked_by_options || [])
-                      .map((w) => `<option value="${escapeHtml(w)}" ${c.worked_by === w ? "selected" : ""}>${escapeHtml(w)}</option>`)
-                      .join("")}
-                  </select>
-                </td>
-                <td>
-                  <select class="inline-select clm-edit" data-cid="${escapeHtml(c.claim_id)}" data-field="inventory_status" ${!canEdit ? "disabled" : ""}>
-                    ${(state.options?.inventory_statuses || [])
-                      .map((s) => `<option value="${s}" ${c.inventory_status === s ? "selected" : ""}>${s}</option>`)
-                      .join("")}
-                  </select>
-                </td>
-                <td>
-                  <select class="inline-select clm-edit" data-cid="${escapeHtml(c.claim_id)}" data-field="status_code" ${!canEdit ? "disabled" : ""}>
-                    ${(state.options?.status_codes || [])
-                      .map((sc) => `<option value="${escapeHtml(sc)}" ${c.status_code === sc ? "selected" : ""}>${escapeHtml(sc)}</option>`)
-                      .join("")}
-                  </select>
-                </td>
-                <td>
-                  <select class="inline-select clm-edit" data-cid="${escapeHtml(c.claim_id)}" data-field="action_code" ${!canEdit ? "disabled" : ""}>
-                    ${(state.options?.action_codes || [])
-                      .map((a) => `<option value="${a}" ${c.action_code === a ? "selected" : ""}>${a}</option>`)
-                      .join("")}
-                  </select>
-                </td>
-                <td style="max-width:220px;font-size:11.5px;color:#334155"><strong>${escapeHtml(c.ai_action_code)}:</strong> ${escapeHtml(c.ai_recommendation)}</td>
-                <td>
-                  <button class="btn btn-sm btn-outline act-ai-esc" data-claim='${escapeHtml(JSON.stringify({ client_id: c.client_id, client_name: c.client_name, payer: c.payer, claim_id: c.claim_id, balance: c.claim_balance, status_code: c.status_code, tfl_days: c.tfl_days_remaining, nearing_tfl: c.nearing_tfl, exceeding_tfl: c.exceeding_tfl }))}'>Escalate</button>
-                </td>
-              </tr>`
-                    )
-                    .join("")
-                : `<tr><td colspan="${queueType === "no_touch" ? 15 : 14}" style="text-align:center;color:#64748b;padding:24px">No claims matching current filters in this queue/bucket.</td></tr>`
-            }
-          </tbody>
-        </table>
-      </div>
+      ${renderWorkqueueToolbar()}
+      ${renderWorkqueueTable(claims, canEdit, "No claims matching current filters in this queue/bucket.")}
     </div>
   `;
 
@@ -1044,34 +1171,11 @@ async function renderClaimsQueue(root, queueType, heading) {
     renderClaimsQueue(root, queueType, heading);
   });
 
-  root.querySelectorAll(".clm-edit").forEach((sel) => {
-    sel.addEventListener("change", async () => {
-      try {
-        await apiFetch(`/api/claims/${encodeURIComponent(sel.dataset.cid)}`, {
-          method: "PATCH",
-          body: { [sel.dataset.field]: sel.value },
-        });
-        showToast(`Updated ${sel.dataset.cid}`, "success");
-        if (sel.dataset.field === "inventory_status" || sel.dataset.field === "worked_by" || sel.dataset.field === "status_code") {
-          renderClaimsQueue(root, queueType, heading);
-        }
-      } catch (err) {
-        showToast(err.message, "error");
-      }
-    });
-  });
-
-  root.querySelectorAll(".act-ai-esc").forEach((btn) => {
-    btn.addEventListener("click", () => openAiEscalationModal(JSON.parse(btn.dataset.claim)));
-  });
+  bindWorkqueueEvents(root, claims, () => renderClaimsQueue(root, queueType, heading));
 
   if (queueType === "no_touch") {
-    const chkAll = document.getElementById("chk-all-nt");
-    chkAll?.addEventListener("change", () => {
-      document.querySelectorAll(".nt-chk").forEach((cb) => (cb.checked = chkAll.checked));
-    });
     document.getElementById("bulk-assign-btn")?.addEventListener("click", async () => {
-      const ids = Array.from(document.querySelectorAll(".nt-chk:checked")).map((c) => c.value);
+      const ids = Array.from(root.querySelectorAll(".wq-chk:checked")).map((c) => c.value);
       if (!ids.length) return showToast("Select at least one No-Touch claim", "error");
       const worked_by = document.getElementById("bulk-collector").value;
       const action_code = document.getElementById("bulk-action").value;
@@ -1088,46 +1192,230 @@ async function renderClaimsQueue(root, queueType, heading) {
 /* ==================== 6. FINDINGS MANAGEMENT ==================== */
 async function renderFindings(root) {
   const data = await apiFetch("/api/findings");
+  const allFindings = data.findings || [];
   const canManage = hasPerm("manage_findings");
+  const tlOptions = state.options?.team_leaders?.length ? state.options.team_leaders : [state.actor];
+
+  const isCompleted = (f) => ["Completed", "Resolved"].includes(f.status);
+  const stageCounts = {
+    all: allFindings.length,
+    open: allFindings.filter((f) => !isCompleted(f)).length,
+    pending_email: allFindings.filter((f) => !isCompleted(f) && !f.email_triggered_date).length,
+    due_1st: allFindings.filter((f) => !isCompleted(f) && f.is_reminder_due && f.auto_due_stage === "1st").length,
+    due_2nd: allFindings.filter((f) => !isCompleted(f) && f.is_reminder_due && f.auto_due_stage === "2nd").length,
+    due_3rd: allFindings.filter((f) => !isCompleted(f) && f.is_reminder_due && f.auto_due_stage === "3rd").length,
+    due_gt3rd: allFindings.filter((f) => !isCompleted(f) && f.is_reminder_due && f.auto_due_stage === "gt3rd").length,
+    completed: allFindings.filter((f) => isCompleted(f)).length,
+  };
+
+  const activeFilter = state.findingFilterStage || "all";
+  const filtered = allFindings.filter((f) => {
+    if (activeFilter === "open") return !isCompleted(f);
+    if (activeFilter === "pending_email") return !isCompleted(f) && !f.email_triggered_date;
+    if (activeFilter === "due_1st") return !isCompleted(f) && f.is_reminder_due && f.auto_due_stage === "1st";
+    if (activeFilter === "due_2nd") return !isCompleted(f) && f.is_reminder_due && f.auto_due_stage === "2nd";
+    if (activeFilter === "due_3rd") return !isCompleted(f) && f.is_reminder_due && f.auto_due_stage === "3rd";
+    if (activeFilter === "due_gt3rd") return !isCompleted(f) && f.is_reminder_due && f.auto_due_stage === "gt3rd";
+    if (activeFilter === "completed") return isCompleted(f);
+    return true;
+  });
+
+  const stagePills = [
+    { key: "all", label: "All Findings", cnt: stageCounts.all, cls: "badge-neutral" },
+    { key: "open", label: "Active Open", cnt: stageCounts.open, cls: "badge-info" },
+    { key: "pending_email", label: "Initial Email Pending", cnt: stageCounts.pending_email, cls: "badge-ai" },
+    { key: "due_1st", label: "1st Reminder Due (7d+)", cnt: stageCounts.due_1st, cls: "badge-warn" },
+    { key: "due_2nd", label: "2nd Reminder Due (14d+)", cnt: stageCounts.due_2nd, cls: "badge-warn" },
+    { key: "due_3rd", label: "3rd Reminder Due (21d+)", cnt: stageCounts.due_3rd, cls: "badge-danger" },
+    { key: "due_gt3rd", label: ">3rd Reminder Due (28d+)", cnt: stageCounts.due_gt3rd, cls: "badge-danger" },
+    { key: "completed", label: "Completed", cnt: stageCounts.completed, cls: "badge-success" },
+  ];
+
   root.innerHTML = `
     <div class="card">
       <div class="card-header">
-        <div><h3 class="card-title">Findings Management</h3><div class="card-subtitle">Audit &amp; AI-detected 90+ AR findings</div></div>
+        <div>
+          <h3 class="card-title">Findings Management &amp; Weekly Team Leader Follow-up</h3>
+          <div class="card-subtitle">Assign Team Leaders, multi-select Findings to copy-paste AI emails, track 7-day weekly reminders (1st / 2nd / 3rd / &gt;3rd), and mark Completed</div>
+        </div>
         ${canManage ? `<button class="btn btn-primary" id="new-finding-btn">+ New Finding</button>` : ""}
       </div>
+
+      <div class="tab-bar" style="margin-bottom:10px">
+        ${stagePills
+          .map(
+            (p) => `
+          <button type="button" class="tab-btn ${activeFilter === p.key ? "active" : ""}" data-fstage="${p.key}">
+            <span>${p.label}</span>
+            <span class="badge ${p.cls} num">${p.cnt}</span>
+          </button>`
+          )
+          .join("")}
+      </div>
+
+      ${
+        canManage
+          ? `
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;background:#eef2ff;border:1px solid #c7d2fe;padding:10px 12px;border-radius:10px;margin-bottom:10px">
+        <strong style="font-size:12.5px;color:#3730a3">Batch Actions:</strong>
+        <button type="button" class="btn btn-sm btn-ai" id="fnd-gen-email-btn">&#10024; Generate AI Email (Copy-Paste)</button>
+        <select id="fnd-stage-picker" class="inline-select">
+          <option value="auto">Auto-Detect Stage</option>
+          <option value="initial">Initial Email</option>
+          <option value="1st">1st Reminder (Week 1)</option>
+          <option value="2nd">2nd Reminder (Week 2)</option>
+          <option value="3rd">3rd Reminder (Week 3)</option>
+          <option value="gt3rd">&gt;3rd Reminder (Week 4+)</option>
+        </select>
+        <button type="button" class="btn btn-sm btn-success" id="fnd-bulk-complete-btn">&#10003; Mark Selected Completed</button>
+      </div>`
+          : ""
+      }
+
       <div class="table-wrap">
         <table>
-          <thead><tr><th>Code</th><th>Client</th><th>Title</th><th>Category</th><th>Severity</th><th>AR Impact</th><th>Owner</th><th>Status</th></tr></thead>
+          <thead>
+            <tr>
+              <th><input type="checkbox" id="chk-all-fnd" title="Select all findings"/></th>
+              <th>Finding / Claims</th><th>Client</th><th>Title &amp; Category</th>
+              <th>Team Leader</th><th>AR Impact</th><th>Email Triggered Date</th>
+              <th>Weekly Reminder Cadence</th><th>Status</th><th>Tools</th>
+            </tr>
+          </thead>
           <tbody>
-            ${data.findings
-              .map(
-                (f) => `
+            ${
+              filtered.length
+                ? filtered
+                    .map((f) => {
+                      const remBadgeCls = isCompleted(f)
+                        ? "badge-success"
+                        : f.is_reminder_due
+                        ? f.auto_due_stage === "3rd" || f.auto_due_stage === "gt3rd"
+                          ? "badge-danger"
+                          : "badge-warn"
+                        : f.email_triggered_date
+                        ? "badge-info"
+                        : "badge-neutral";
+                      const fTeamLeader = f.team_leader || f.owner || "";
+                      const mergedLeaders = tlOptions.includes(fTeamLeader) || !fTeamLeader ? tlOptions : [fTeamLeader, ...tlOptions];
+                      return `
               <tr>
-                <td><strong>${escapeHtml(f.finding_code)}</strong> ${f.ai_generated ? '<span class="badge badge-ai">AI</span>' : ""}</td>
-                <td>${escapeHtml(f.client_name)}</td>
-                <td><strong>${escapeHtml(f.title)}</strong><div style="font-size:11px;color:#64748b">${escapeHtml(f.description)}</div></td>
-                <td>${escapeHtml(f.category)}</td>
-                <td><span class="badge ${f.severity === "Critical" ? "badge-danger" : f.severity === "High" ? "badge-warn" : "badge-info"}">${escapeHtml(f.severity)}</span></td>
-                <td class="num"><strong>${fmtCurrency(f.ar_impact)}</strong></td>
-                <td>${escapeHtml(f.owner)}</td>
+                <td><input type="checkbox" class="fnd-chk" value="${f.id}"/></td>
                 <td>
-                  <select class="inline-select fnd-status" data-id="${f.id}" ${!canManage ? "disabled" : ""}>
-                    ${["Open", "In Progress", "Escalated", "Resolved"].map((s) => `<option ${f.status === s ? "selected" : ""}>${s}</option>`).join("")}
+                  <strong>${escapeHtml(f.finding_code)}</strong> ${f.ai_generated ? '<span class="badge badge-ai">AI</span>' : ""}
+                  <div style="margin-top:3px">
+                    <button type="button" class="btn btn-sm btn-ghost fnd-view-claims" data-fid="${f.id}" style="padding:2px 6px;font-size:11px;color:#4f46e5">
+                      ${f.linked_claim_count || (f.claim_id ? 1 : 0)} Claim(s)
+                    </button>
+                  </div>
+                </td>
+                <td>${escapeHtml(f.client_name)}</td>
+                <td style="max-width:250px">
+                  <strong>${escapeHtml(f.title)}</strong>
+                  <div style="font-size:11px;color:#64748b">${escapeHtml(f.category)} &bull; <span class="badge ${f.severity === "Critical" ? "badge-danger" : f.severity === "High" ? "badge-warn" : "badge-info"}">${escapeHtml(f.severity)}</span></div>
+                </td>
+                <td>
+                  <select class="inline-select fnd-tl-sel" data-id="${f.id}" ${!canManage ? "disabled" : ""}>
+                    ${mergedLeaders.map((tl) => `<option value="${escapeHtml(tl)}" ${fTeamLeader === tl ? "selected" : ""}>${escapeHtml(tl)}</option>`).join("")}
                   </select>
                 </td>
-              </tr>`
-              )
-              .join("")}
+                <td class="num"><strong>${fmtCurrency(f.ar_impact)}</strong></td>
+                <td>
+                  <input type="date" class="inline-select fnd-trig-input" data-id="${f.id}" value="${escapeHtml(f.email_triggered_date || "")}" ${!canManage ? "disabled" : ""} />
+                </td>
+                <td>
+                  <span class="badge ${remBadgeCls}">${escapeHtml(f.reminder_stage_label || "Initial Email Pending")}</span>
+                  ${f.next_reminder_due_date && !isCompleted(f) ? `<div style="font-size:10.5px;color:#64748b;margin-top:2px">Next due: ${escapeHtml(f.next_reminder_due_date)}</div>` : ""}
+                </td>
+                <td>
+                  <select class="inline-select fnd-status" data-id="${f.id}" ${!canManage ? "disabled" : ""}>
+                    ${["Open", "In Progress", "Escalated", "Completed", "Resolved"].map((s) => `<option ${f.status === s ? "selected" : ""}>${s}</option>`).join("")}
+                  </select>
+                </td>
+                <td>
+                  <div style="display:flex;gap:4px;flex-wrap:wrap">
+                    <button type="button" class="btn btn-sm btn-outline fnd-row-email" data-id="${f.id}" data-stage="${escapeHtml(f.auto_due_stage === "completed" ? "initial" : f.auto_due_stage || "initial")}">AI Email</button>
+                    ${
+                      canManage && !isCompleted(f)
+                        ? `<button type="button" class="btn btn-sm btn-success fnd-row-complete" data-id="${f.id}">Complete</button>`
+                        : ""
+                    }
+                  </div>
+                </td>
+              </tr>`;
+                    })
+                    .join("")
+                : `<tr><td colspan="10" style="text-align:center;color:#64748b;padding:24px">No findings match the selected stage filter.</td></tr>`
+            }
           </tbody>
         </table>
       </div>
     </div>
   `;
+
+  const fMap = Object.fromEntries(allFindings.map((f) => [String(f.id), f]));
+  root.querySelectorAll("[data-fstage]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.findingFilterStage = btn.dataset.fstage;
+      renderFindings(root);
+    });
+  });
   document.getElementById("new-finding-btn")?.addEventListener("click", () => openNewFindingModal());
+
+  const chkAll = document.getElementById("chk-all-fnd");
+  chkAll?.addEventListener("change", () => {
+    root.querySelectorAll(".fnd-chk").forEach((cb) => (cb.checked = chkAll.checked));
+  });
+
+  document.getElementById("fnd-gen-email-btn")?.addEventListener("click", () => {
+    const ids = Array.from(root.querySelectorAll(".fnd-chk:checked")).map((c) => Number(c.value));
+    if (!ids.length) return showToast("Select at least one Finding first", "error");
+    const stg = document.getElementById("fnd-stage-picker")?.value || "auto";
+    openFindingEmailModal(ids, stg, () => renderFindings(root));
+  });
+
+  document.getElementById("fnd-bulk-complete-btn")?.addEventListener("click", async () => {
+    const ids = Array.from(root.querySelectorAll(".fnd-chk:checked")).map((c) => Number(c.value));
+    if (!ids.length) return showToast("Select at least one Finding to mark Completed", "error");
+    await apiFetch("/api/findings/complete", { method: "POST", body: { finding_ids: ids } });
+    showToast(`Marked ${ids.length} finding(s) Completed`, "success");
+    renderFindings(root);
+  });
+
+  root.querySelectorAll(".fnd-row-email").forEach((b) =>
+    b.addEventListener("click", () => openFindingEmailModal([Number(b.dataset.id)], b.dataset.stage || "auto", () => renderFindings(root)))
+  );
+  root.querySelectorAll(".fnd-row-complete").forEach((b) =>
+    b.addEventListener("click", async () => {
+      await apiFetch("/api/findings/complete", { method: "POST", body: { finding_ids: [Number(b.dataset.id)] } });
+      showToast("Finding marked Completed", "success");
+      renderFindings(root);
+    })
+  );
+  root.querySelectorAll(".fnd-view-claims").forEach((b) =>
+    b.addEventListener("click", () => {
+      const f = fMap[b.dataset.fid];
+      if (f) openFindingClaimsModal(f);
+    })
+  );
   root.querySelectorAll(".fnd-status").forEach((s) =>
     s.addEventListener("change", async () => {
       await apiFetch(`/api/findings/${s.dataset.id}`, { method: "PATCH", body: { status: s.value } });
       showToast("Finding status updated", "success");
+      renderFindings(root);
+    })
+  );
+  root.querySelectorAll(".fnd-tl-sel").forEach((s) =>
+    s.addEventListener("change", async () => {
+      await apiFetch(`/api/findings/${s.dataset.id}`, { method: "PATCH", body: { team_leader: s.value, owner: s.value } });
+      showToast(`Assigned Team Leader: ${s.value}`, "success");
+    })
+  );
+  root.querySelectorAll(".fnd-trig-input").forEach((inp) =>
+    inp.addEventListener("change", async () => {
+      await apiFetch(`/api/findings/${inp.dataset.id}`, { method: "PATCH", body: { email_triggered_date: inp.value } });
+      showToast("Updated Email Triggered Date", "success");
+      renderFindings(root);
     })
   );
 }
@@ -1286,30 +1574,31 @@ async function renderEscalations(root) {
   root.innerHTML = `
     <div class="card">
       <div class="card-header">
-        <div><h3 class="card-title">Email Escalation Repository</h3><div class="card-subtitle">Tracked payer &amp; client escalations with AI email drafting</div></div>
+        <div><h3 class="card-title">Email Escalation Repository</h3><div class="card-subtitle">Central tracker for all generated AI emails across Claim Escalations &amp; Findings (Initial + 1st / 2nd / 3rd / &gt;3rd Weekly Reminders)</div></div>
         ${canSend ? `<button class="btn btn-ai" id="new-esc-btn">&#10024; Compose AI Escalation</button>` : ""}
       </div>
       <div class="table-wrap">
         <table>
-          <thead><tr><th>Code</th><th>Client</th><th>Payer</th><th>Level</th><th>Subject</th><th>AR at Risk</th><th>SLA Due</th><th>Status</th><th>Preview</th></tr></thead>
+          <thead><tr><th>Code</th><th>Ref / Findings</th><th>Client</th><th>Payer</th><th>Stage / Level</th><th>Subject &amp; Recipient</th><th>AR at Risk</th><th>Next / SLA Due</th><th>Status</th><th>Preview</th></tr></thead>
           <tbody>
             ${data.escalations
               .map(
                 (e) => `
               <tr>
                 <td><strong>${escapeHtml(e.escalation_code)}</strong></td>
+                <td style="font-size:11.5px;color:#334155">${escapeHtml(e.claim_id || "—")}</td>
                 <td>${escapeHtml(e.client_name)}</td>
                 <td>${escapeHtml(e.payer)}</td>
-                <td><span class="badge ${e.escalation_level.includes("3") ? "badge-danger" : "badge-warn"}">${escapeHtml(e.escalation_level)}</span></td>
-                <td><strong>${escapeHtml(e.subject)}</strong><div style="font-size:11px;color:#64748b">To: ${escapeHtml(e.recipient_email)}</div></td>
+                <td><span class="badge ${e.escalation_level.includes("3") || e.escalation_level.includes("2") ? (e.escalation_level.includes("3") ? "badge-danger" : "badge-warn") : "badge-info"}">${escapeHtml(e.escalation_level)}</span></td>
+                <td><strong>${escapeHtml(e.subject)}</strong><div style="font-size:11px;color:#64748b">To: ${escapeHtml(e.recipient_email)} (${escapeHtml(e.recipient_role)})</div></td>
                 <td class="num"><strong>${fmtCurrency(e.ar_at_risk)}</strong></td>
                 <td class="num">${escapeHtml(e.sla_due_date)}</td>
                 <td>
                   <select class="inline-select esc-status" data-id="${e.id}" ${!canSend ? "disabled" : ""}>
-                    ${["Sent", "Awaiting Response", "Escalated", "Resolved"].map((s) => `<option ${e.status === s ? "selected" : ""}>${s}</option>`).join("")}
+                    ${["Logged (Copy-Paste)", "Sent", "Awaiting Response", "Escalated", "Resolved", "Completed"].map((s) => `<option ${e.status === s ? "selected" : ""}>${s}</option>`).join("")}
                   </select>
                 </td>
-                <td><button class="btn btn-sm btn-outline view-esc-btn" data-esc='${escapeHtml(JSON.stringify(e))}'>View Email</button></td>
+                <td><button class="btn btn-sm btn-outline view-esc-btn" data-esc='${escapeHtml(JSON.stringify(e))}'>View / Copy</button></td>
               </tr>`
               )
               .join("")}
@@ -1330,13 +1619,25 @@ async function renderEscalations(root) {
     b.addEventListener("click", () => {
       const e = JSON.parse(b.dataset.esc);
       openModal(
-        `Escalation ${e.escalation_code}`,
+        `Email Record — ${e.escalation_code}`,
         `<div style="font-size:13px">
-          <p><strong>To:</strong> ${escapeHtml(e.recipient_email)} (${escapeHtml(e.recipient_role)})</p>
+          <p><strong>To:</strong> ${escapeHtml(e.recipient_email)} (${escapeHtml(e.recipient_role)}) &bull; <strong>Stage/Level:</strong> ${escapeHtml(e.escalation_level)}</p>
           <p><strong>Subject:</strong> ${escapeHtml(e.subject)}</p>
-          <pre style="white-space:pre-wrap;background:#f8fafc;border:1px solid #e2e8f0;padding:12px;border-radius:8px;font-family:inherit">${escapeHtml(e.email_body)}</pre>
-        </div>`
+          <div style="display:flex;gap:6px;margin-bottom:8px">
+            <button type="button" class="btn btn-sm btn-outline" id="view-esc-copy-subj">Copy Subject</button>
+            <button type="button" class="btn btn-sm btn-outline" id="view-esc-copy-body">Copy Body</button>
+            <button type="button" class="btn btn-sm btn-primary" id="view-esc-copy-all">Copy Subject + Body</button>
+          </div>
+          <pre style="white-space:pre-wrap;background:#f8fafc;border:1px solid #e2e8f0;padding:12px;border-radius:8px;font-family:inherit;max-height:360px;overflow:auto">${escapeHtml(e.email_body)}</pre>
+        </div>`,
+        true
       );
+      const cp = async (t, m) => {
+        try { await navigator.clipboard.writeText(t); showToast(m, "success"); } catch { showToast("Copy with Ctrl+C", "info"); }
+      };
+      document.getElementById("view-esc-copy-subj")?.addEventListener("click", () => cp(e.subject, "Copied Subject"));
+      document.getElementById("view-esc-copy-body")?.addEventListener("click", () => cp(e.email_body, "Copied Body"));
+      document.getElementById("view-esc-copy-all")?.addEventListener("click", () => cp(`Subject: ${e.subject}\n\n${e.email_body}`, "Copied Subject + Body"));
     })
   );
 }
@@ -2070,11 +2371,203 @@ async function openNewUserModal() {
   });
 }
 
+function openMoveToFindingModal(selectedClaims, onDone) {
+  const totalBal = selectedClaims.reduce((s, c) => s + Number(c.claim_balance || 0), 0);
+  const firstClaim = selectedClaims[0] || {};
+  const payers = Array.from(new Set(selectedClaims.map((c) => c.payer).filter(Boolean)));
+  const tlList = state.options?.team_leaders?.length ? state.options.team_leaders : [state.actor];
+
+  openModal(
+    `Move ${selectedClaims.length} Claim(s) to Finding Management`,
+    `<form id="frm-move-finding" class="form-grid">
+      <div class="form-group full" style="background:#f8fafc;border:1px solid #e2e8f0;padding:10px 12px;border-radius:8px;font-size:12px">
+        <strong>Selected Claims (${selectedClaims.length}):</strong>
+        <div style="margin-top:4px;color:#334155">${selectedClaims.map((c) => `${escapeHtml(c.claim_id)} (${fmtCurrency(c.claim_balance)})`).join(", ")}</div>
+        <div style="margin-top:4px;color:#4f46e5"><strong>Combined AR Impact: ${fmtCurrency(totalBal)}</strong></div>
+      </div>
+      <div class="form-group"><label>Client</label><select name="client_id" required>${clientOptionsHtml(firstClaim.client_id || "")}</select></div>
+      <div class="form-group"><label>Assign Team Leader</label>
+        <select name="team_leader" required>
+          ${tlList.map((tl) => `<option value="${escapeHtml(tl)}">${escapeHtml(tl)}</option>`).join("")}
+        </select>
+      </div>
+      <div class="form-group full"><label>Finding / Issue Title</label><input name="title" value="${escapeHtml(`${payers.length === 1 ? payers[0] : "Multi-Payer"} Audit Issue (${selectedClaims.length} claims)`)}" required/></div>
+      <div class="form-group"><label>Category</label>
+        <select name="category">
+          <option>Inventory Backlog</option><option>Authorization</option><option>Payer EDI</option>
+          <option>Timely Filing</option><option>Clinical Appeal</option><option>Front-End Coding</option>
+          <option>Coding / Modifiers</option><option>COB / Secondary</option>
+        </select>
+      </div>
+      <div class="form-group"><label>Severity</label><select name="severity"><option>Critical</option><option selected>High</option><option>Medium</option></select></div>
+      <div class="form-group full"><label>Issue Notes / Observations</label><textarea name="description" rows="2">Routed ${selectedClaims.length} claims ($${totalBal.toLocaleString()}) from workqueue for Team Leader resolution.</textarea></div>
+      <div class="form-group full"><button class="btn btn-ai" type="submit">Move to Finding Management &amp; Assign Team Leader</button></div>
+    </form>`,
+    true
+  );
+
+  document.getElementById("frm-move-finding").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const fd = Object.fromEntries(new FormData(e.target).entries());
+    const res = await apiFetch("/api/findings/from-claims", {
+      method: "POST",
+      body: { ...fd, claim_ids: selectedClaims.map((c) => c.claim_id) },
+    });
+    closeModal();
+    showToast(`Created ${res.finding_code} (${res.claim_count} claims) assigned to ${res.team_leader}`, "success");
+    if (onDone) onDone();
+  });
+}
+
+function openFindingClaimsModal(finding) {
+  const rows = finding.linked_claims || [];
+  openModal(
+    `${finding.finding_code} — Linked Claims (${rows.length})`,
+    `<div style="font-size:12.5px;margin-bottom:10px">
+      <strong>Issue:</strong> ${escapeHtml(finding.title)} &bull; <strong>Team Leader:</strong> ${escapeHtml(finding.team_leader || finding.owner)} &bull; <strong>AR Impact:</strong> ${fmtCurrency(finding.ar_impact)}
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Visit/Claim #</th><th>MRN / Chart #</th><th>Payer</th><th>DOS</th><th>Age / Bucket</th><th>Balance</th><th>Status Code</th><th>TFL Status</th></tr></thead>
+        <tbody>
+          ${
+            rows.length
+              ? rows
+                  .map(
+                    (c) => `
+              <tr>
+                <td><strong>${escapeHtml(c.claim_id)}</strong></td>
+                <td class="num">${escapeHtml(c.mrn_chart || "—")}</td>
+                <td>${escapeHtml(c.payer)}</td>
+                <td class="num">${escapeHtml(c.dos)}</td>
+                <td class="num">${c.aging_days}d <span class="badge badge-neutral">${escapeHtml(c.aging_bucket)}</span></td>
+                <td class="num"><strong>${fmtCurrency(c.claim_balance)}</strong></td>
+                <td>${escapeHtml(c.status_code)}</td>
+                <td>${escapeHtml(c.tfl_status || "Within TFL")}</td>
+              </tr>`
+                  )
+                  .join("")
+              : `<tr><td colspan="8" style="color:#64748b">Linked reference: ${escapeHtml(finding.claim_id || "None")}</td></tr>`
+          }
+        </tbody>
+      </table>
+    </div>`,
+    true
+  );
+}
+
+async function openFindingEmailModal(findingIds, initialStage = "auto", onDone = null) {
+  const loadDraft = async (stageVal, trigDateVal = "") => {
+    return apiFetch("/api/findings/generate-email", {
+      method: "POST",
+      body: {
+        finding_ids: findingIds,
+        reminder_stage: stageVal,
+        triggered_date: trigDateVal,
+        record_trigger: false,
+      },
+    });
+  };
+
+  let draft = await loadDraft(initialStage);
+  openModal(
+    `AI Email Generator (Copy & Paste to Email Box) — ${findingIds.length} Finding(s)`,
+    `<div class="form-grid">
+      <div class="form-group">
+        <label>Reminder Stage (7-Day Weekly Cadence)</label>
+        <select id="fnd-em-stage">
+          <option value="initial" ${draft.stage === "initial" ? "selected" : ""}>Initial Email</option>
+          <option value="1st" ${draft.stage === "1st" ? "selected" : ""}>1st Reminder (Week 1 / 7+ days)</option>
+          <option value="2nd" ${draft.stage === "2nd" ? "selected" : ""}>2nd Reminder (Week 2 / 14+ days)</option>
+          <option value="3rd" ${draft.stage === "3rd" ? "selected" : ""}>3rd Reminder (Week 3 / 21+ days)</option>
+          <option value="gt3rd" ${draft.stage === "gt3rd" ? "selected" : ""}>&gt;3rd Reminder (Week 4+ Escalated)</option>
+        </select>
+      </div>
+      <div class="form-group">
+        <label>Email Triggered Date (Starts 7-Day Reminder Clock)</label>
+        <input type="date" id="fnd-em-trigdate" value="${escapeHtml(draft.triggered_date || "")}"/>
+      </div>
+      <div class="form-group full">
+        <div style="display:flex;justify-content:space-between;align-items:center">
+          <label>AI Generated Email Subject</label>
+          <button type="button" class="btn btn-sm btn-outline" id="copy-em-subj">Copy Subject</button>
+        </div>
+        <input id="fnd-em-subject" value="${escapeHtml(draft.subject)}"/>
+      </div>
+      <div class="form-group full">
+        <div style="display:flex;justify-content:space-between;align-items:center">
+          <label>AI Generated Email Body</label>
+          <div style="display:flex;gap:6px">
+            <button type="button" class="btn btn-sm btn-outline" id="copy-em-body">Copy Body</button>
+            <button type="button" class="btn btn-sm btn-primary" id="copy-em-all">Copy Subject + Body</button>
+          </div>
+        </div>
+        <textarea id="fnd-em-body" rows="11" style="font-family:ui-monospace,Consolas,monospace;font-size:12px">${escapeHtml(draft.body)}</textarea>
+      </div>
+      <div class="form-group full" style="background:#f8fafc;border:1px solid #e2e8f0;padding:8px 10px;border-radius:8px;font-size:12px;color:#475569">
+        Note: Emails are NOT sent automatically. Copy &amp; paste the subject/body into your Outlook/Gmail box, then click <strong>Save Triggered Date &amp; Stage</strong> below to track your 1-week reminders.
+      </div>
+      <div class="form-group full">
+        <button type="button" class="btn btn-ai" id="save-em-tracking">Save Triggered Date &amp; Reminder Stage</button>
+      </div>
+    </div>`,
+    true
+  );
+
+  const stageSel = document.getElementById("fnd-em-stage");
+  const dateInp = document.getElementById("fnd-em-trigdate");
+  const subjInp = document.getElementById("fnd-em-subject");
+  const bodyInp = document.getElementById("fnd-em-body");
+
+  stageSel.addEventListener("change", async () => {
+    const next = await loadDraft(stageSel.value, dateInp.value);
+    subjInp.value = next.subject;
+    bodyInp.value = next.body;
+  });
+
+  const copyText = async (txt, msg) => {
+    try {
+      await navigator.clipboard.writeText(txt);
+      showToast(msg, "success");
+    } catch {
+      showToast("Copy from text box with Ctrl+C", "info");
+    }
+  };
+  document.getElementById("copy-em-subj").addEventListener("click", () => copyText(subjInp.value, "Copied Email Subject"));
+  document.getElementById("copy-em-body").addEventListener("click", () => copyText(bodyInp.value, "Copied Email Body"));
+  document.getElementById("copy-em-all").addEventListener("click", () =>
+    copyText(`Subject: ${subjInp.value}\n\n${bodyInp.value}`, "Copied Subject & Body to clipboard")
+  );
+
+  document.getElementById("save-em-tracking").addEventListener("click", async () => {
+    const saved = await apiFetch("/api/findings/generate-email", {
+      method: "POST",
+      body: {
+        finding_ids: findingIds,
+        reminder_stage: stageSel.value,
+        triggered_date: dateInp.value,
+        subject: subjInp.value,
+        email_body: bodyInp.value,
+        record_trigger: true,
+      },
+    });
+    closeModal();
+    showToast(`Saved Triggered Date & logged in Email Escalations (${saved.escalation_code || "OK"})`, "success");
+    if (onDone) onDone();
+  });
+}
+
 function openNewFindingModal(prefill = {}) {
+  const tlList = state.options?.team_leaders?.length ? state.options.team_leaders : [state.actor];
   openModal(
     "Create Finding",
     `<form id="frm-finding" class="form-grid">
-      <div class="form-group full"><label>Client</label><select name="client_id" required>${clientOptionsHtml(prefill.client_id || "")}</select></div>
+      <div class="form-group"><label>Client</label><select name="client_id" required>${clientOptionsHtml(prefill.client_id || "")}</select></div>
+      <div class="form-group"><label>Assign Team Leader</label>
+        <select name="team_leader" required>
+          ${tlList.map((tl) => `<option value="${escapeHtml(tl)}">${escapeHtml(tl)}</option>`).join("")}
+        </select>
+      </div>
       <div class="form-group full"><label>Finding Title</label><input name="title" value="${prefill.claim_id ? `AI Risk Audit: ${escapeHtml(prefill.claim_id)} (${escapeHtml(prefill.status_code || "")})` : ""}" required/></div>
       <div class="form-group"><label>Visit/Claim # (Optional)</label><input name="claim_id" value="${escapeHtml(prefill.claim_id || "")}"/></div>
       <div class="form-group"><label>AR Impact ($)</label><input name="ar_impact" type="number" step="0.01" value="${prefill.balance || 15000}"/></div>
@@ -2185,11 +2678,32 @@ async function openAiEscalationModal(prefill = {}) {
       <div class="form-group"><label>Escalation Level</label><input name="escalation_level" value="${escapeHtml(draft.level)}"/></div>
       <div class="form-group"><label>Visit/Claim #</label><input name="claim_id" value="${escapeHtml(prefill.claim_id || "")}"/></div>
       <div class="form-group"><label>AR at Risk ($)</label><input name="ar_at_risk" type="number" step="0.01" value="${prefill.balance || 15000}"/></div>
-      <div class="form-group full"><label>Subject</label><input name="subject" value="${escapeHtml(draft.subject)}" required/></div>
-      <div class="form-group full"><label>AI-Generated Escalation Body</label><textarea name="email_body" rows="7" required>${escapeHtml(draft.body)}</textarea></div>
-      <div class="form-group full"><button class="btn btn-ai" type="submit">Log &amp; Send Escalation</button></div>
+      <div class="form-group full">
+        <div style="display:flex;justify-content:space-between;align-items:center">
+          <label>Subject</label>
+          <button type="button" class="btn btn-sm btn-outline" id="esc-cp-subj">Copy Subject</button>
+        </div>
+        <input name="subject" id="esc-subj-inp" value="${escapeHtml(draft.subject)}" required/>
+      </div>
+      <div class="form-group full">
+        <div style="display:flex;justify-content:space-between;align-items:center">
+          <label>AI-Generated Email Body</label>
+          <div style="display:flex;gap:6px">
+            <button type="button" class="btn btn-sm btn-outline" id="esc-cp-body">Copy Body</button>
+            <button type="button" class="btn btn-sm btn-primary" id="esc-cp-all">Copy Subject + Body</button>
+          </div>
+        </div>
+        <textarea name="email_body" id="esc-body-inp" rows="7" required>${escapeHtml(draft.body)}</textarea>
+      </div>
+      <div class="form-group full"><button class="btn btn-ai" type="submit">Log to Email Escalations Repository</button></div>
     </form>`
   );
+  const cpEsc = async (t, m) => {
+    try { await navigator.clipboard.writeText(t); showToast(m, "success"); } catch { showToast("Copy with Ctrl+C", "info"); }
+  };
+  document.getElementById("esc-cp-subj")?.addEventListener("click", () => cpEsc(document.getElementById("esc-subj-inp").value, "Copied Subject"));
+  document.getElementById("esc-cp-body")?.addEventListener("click", () => cpEsc(document.getElementById("esc-body-inp").value, "Copied Body"));
+  document.getElementById("esc-cp-all")?.addEventListener("click", () => cpEsc(`Subject: ${document.getElementById("esc-subj-inp").value}\n\n${document.getElementById("esc-body-inp").value}`, "Copied Subject + Body"));
   document.getElementById("frm-esc").addEventListener("submit", async (e) => {
     e.preventDefault();
     await apiFetch("/api/escalations", { method: "POST", body: Object.fromEntries(new FormData(e.target).entries()) });

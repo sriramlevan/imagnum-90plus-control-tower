@@ -929,6 +929,7 @@ class ControlTowerTests(unittest.TestCase):
 
         app_js = (Path(__file__).resolve().parents[1] / "static" / "js" / "app.js").read_text(encoding="utf-8")
         styles_css = (Path(__file__).resolve().parents[1] / "static" / "css" / "styles.css").read_text(encoding="utf-8")
+        index_html = (Path(__file__).resolve().parents[1] / "static" / "index.html").read_text(encoding="utf-8")
         self.assertIn("renderSortableTh", app_js)
         self.assertIn("toggleSortState", app_js)
         self.assertIn("sortRowsLocally", app_js)
@@ -937,6 +938,10 @@ class ControlTowerTests(unittest.TestCase):
         self.assertNotIn("Top Denial / Status Codes in 90+ AR", app_js)
         self.assertNotIn("renderInlineSectionHelp", app_js)
         self.assertIn("openSectionHelpModal", app_js)
+        self.assertNotIn("f-inventory_status", index_html)
+        self.assertNotIn("f-priority", index_html)
+        self.assertNotIn("f-inventory_status", app_js)
+        self.assertNotIn("f-priority", app_js)
 
 
 if __name__ == "__main__":

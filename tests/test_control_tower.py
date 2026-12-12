@@ -850,6 +850,37 @@ class ControlTowerTests(unittest.TestCase):
         self.assertIn("requireSelectedUploadClient", app_js)
         self.assertIn("Select a Client (Required)", app_js)
 
+    def test_ai_copilot_exact_answers(self) -> None:
+        st, _, bd = self._call("GET", "/api/claims?page_size=5")
+        self.assertEqual(st, 200)
+        sample_claim = json.loads(bd)["claims"][0]
+
+        # 1. Exact Claim ID lookup
+        st, _, bd = self._call("POST", "/api/ai/query", {"question": f"Details for {sample_claim['claim_id']}"})
+        self.assertEqual(st, 200)
+        ans = json.loads(bd)["answer"]
+        self.assertIn(sample_claim["claim_id"], ans)
+        self.assertIn(sample_claim["payer"], ans)
+
+        # 2. Payer-specific query
+        st, _, bd = self._call("POST", "/api/ai/query", {"question": f"Show {sample_claim['payer']} claims in 90+"})
+        self.assertEqual(st, 200)
+        ans_p = json.loads(bd)["answer"]
+        self.assertIn("Payer Analysis", ans_p)
+        self.assertIn(sample_claim["payer"], ans_p)
+
+        # 3. No Touch uses Yet to address, High Dollar, Bucket Breakdown, TFL 4-way, Top Payers
+        for prompt, expected in [
+            ("Show No Touch claims", "Yet to address"),
+            ("Show high dollar 90+ claims", "High Dollar Inventory"),
+            ("Aging bucket breakdown", "Aging Bucket Breakdown"),
+            ("Show top TFL risks", "TFL Exceeded (No followup happen)"),
+            ("Show top payers", "Top Insurance Payers"),
+        ]:
+            st, _, qbd = self._call("POST", "/api/ai/query", {"question": prompt})
+            self.assertEqual(st, 200)
+            self.assertIn(expected, json.loads(qbd)["answer"])
+
 
 if __name__ == "__main__":
     unittest.main()

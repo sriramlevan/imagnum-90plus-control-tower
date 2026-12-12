@@ -81,10 +81,19 @@ class ControlTowerTests(unittest.TestCase):
             "Aging Days,Aging Bucket,Action Code,Status Code,TFL Limit\n"
             f"CLM-TEST-701,CLT-001,MRN-701,John Doe,1980-01-01,123-45-6789,Aetna,Main Campus,{d_old},12000,190,180+,ESC_PAYER,CO-197 Pre-Auth,180\n"
         )
+        # Attempting upload without selecting a client is rejected cleanly
+        st_nc, _, bd_nc = self._call(
+            "POST",
+            "/api/aging-uploads",
+            {"file_name": "no_client.csv", "csv_text": csv_text},
+        )
+        self.assertEqual(st_nc, 400)
+        self.assertIn("Client selection is required", json.loads(bd_nc)["error"])
+
         st, _, bd = self._call(
             "POST",
             "/api/aging-uploads",
-            {"file_name": "test_aging.csv", "csv_text": csv_text},
+            {"file_name": "test_aging.csv", "client_id": 1, "csv_text": csv_text},
         )
         self.assertEqual(st, 201)
         res = json.loads(bd)
@@ -117,7 +126,7 @@ class ControlTowerTests(unittest.TestCase):
         st, _, bd = self._call(
             "POST",
             "/api/aging-uploads",
-            {"file_name": "test_aging.xlsx", "content_base64": base64.b64encode(xlsx_bytes).decode("ascii")},
+            {"file_name": "test_aging.xlsx", "client_id": 2, "content_base64": base64.b64encode(xlsx_bytes).decode("ascii")},
         )
         self.assertEqual(st, 201)
         self.assertEqual(json.loads(bd)["inserted_rows"], 1)
@@ -457,7 +466,7 @@ class ControlTowerTests(unittest.TestCase):
             f"TFL-NR-FU,CLT-001,MRN-104,Cigna,Main,{d_nearing},5400,80,61-90,REBILL,CO-16 Missing Info,90\n"
             f"TFL-OK,CLT-001,MRN-105,UnitedHealthcare,Main,{d_safe},2000,30,0-30,PAYER_CALL,PEND-REVIEW,180\n"
         )
-        st, _, _ = self._call("POST", "/api/aging-uploads", {"file_name": "tfl_auto.csv", "csv_text": csv_text})
+        st, _, _ = self._call("POST", "/api/aging-uploads", {"file_name": "tfl_auto.csv", "client_id": 1, "csv_text": csv_text})
         self.assertEqual(st, 201)
 
         with get_conn(self.db_path) as conn:
@@ -497,7 +506,7 @@ class ControlTowerTests(unittest.TestCase):
             "Visit/Claim #,Client Code,MRN / Chart #,Patient Name,Payer,Location,DOS,Claim Balance,Aging Days,Aging Bucket,Action Code,Status Code,TFL Limit\n"
             f"VST-8801,CLT-001,CHART-9981,Jane Doe,Aetna,Main Campus,{d_ex},11500,200,180+,ESC_PAYER,Yet to address,180\n"
         )
-        st, _, bd = self._call("POST", "/api/aging-uploads", {"file_name": "visit_mrn.csv", "csv_text": csv_text})
+        st, _, bd = self._call("POST", "/api/aging-uploads", {"file_name": "visit_mrn.csv", "client_id": 1, "csv_text": csv_text})
         self.assertEqual(st, 201)
         res = json.loads(bd)
         self.assertEqual(res["inserted_rows"], 1)
@@ -526,7 +535,7 @@ class ControlTowerTests(unittest.TestCase):
             f"2136492,CLT-001,MRN-C01,Aetna,Main Clinic,{d240},93000,2500,240,181-365,CLIENT_CUSTOM_ACT,{long_status},180\n"
             f"CUST-02,CLT-001,MRN-C02,Aetna,Main Clinic,{d75},99214,9500,75,61-90,,Yet to Address,180\n"
         )
-        st, _, bd = self._call("POST", "/api/aging-uploads", {"file_name": "custom_codes.csv", "csv_text": custom_csv})
+        st, _, bd = self._call("POST", "/api/aging-uploads", {"file_name": "custom_codes.csv", "client_id": 1, "csv_text": custom_csv})
         self.assertEqual(st, 201)
         up_info = json.loads(bd)
         cust_bid = up_info["batch_id"]
@@ -559,7 +568,7 @@ class ControlTowerTests(unittest.TestCase):
             "Visit/Claim #,Client Code,MRN / Chart #,Payer,Location,DOS,Claim Balance,Aging Days,Aging Bucket,Action Code,Status Code,TFL Limit\n"
             f"BAD-01,CLT-999,MRN-B01,12345,N/A,{d75},-50,75,0-30,CUSTOM_ACT,,0\n"
         )
-        st, _, bd = self._call("POST", "/api/aging-uploads", {"file_name": "bad.csv", "csv_text": bad_csv})
+        st, _, bd = self._call("POST", "/api/aging-uploads", {"file_name": "bad.csv", "client_id": 1, "csv_text": bad_csv})
         self.assertEqual(st, 400)
         err_res = json.loads(bd)
         joined_errs = " | ".join(err_res["validation_errors"])
@@ -580,7 +589,7 @@ class ControlTowerTests(unittest.TestCase):
             "Visit/Claim #,Client Code,MRN / Chart #,Provider Name,Payer,Location,DOS,Claim Balance,Aging Days,Aging Bucket,Action Code,Status Code,TFL Limit\n"
             f"BAD-02,CLT-001,MRN-B02,Dr. Legacy,Aetna,Main Clinic,{d75},9000,75,61-90,PAYER_CALL,Yet to address,180\n"
         )
-        st, _, bd = self._call("POST", "/api/aging-uploads", {"file_name": "bad_col.csv", "csv_text": bad_col_csv})
+        st, _, bd = self._call("POST", "/api/aging-uploads", {"file_name": "bad_col.csv", "client_id": 1, "csv_text": bad_col_csv})
         self.assertEqual(st, 400)
         self.assertIn("Provider Name", json.loads(bd)["error"])
 
@@ -590,7 +599,7 @@ class ControlTowerTests(unittest.TestCase):
             f"MIST-01,CLT-001,MRN-M01,Aetna,Main Clinic,{d120},14000,120,91-120,ESC_PAYER,Yet to address,180\n"
             f"MIST-02,CLT-001,MRN-M02,Aetna,Main Clinic,{d75},12000,75,61-90,APPEAL_L1,CO-50 Med Necessity,180\n"
         )
-        st, _, bd = self._call("POST", "/api/aging-uploads", {"file_name": "mistaken.csv", "csv_text": good_csv})
+        st, _, bd = self._call("POST", "/api/aging-uploads", {"file_name": "mistaken.csv", "client_id": 1, "csv_text": good_csv})
         self.assertEqual(st, 201)
         up_res = json.loads(bd)
         bid = up_res["batch_id"]
@@ -734,7 +743,7 @@ class ControlTowerTests(unittest.TestCase):
         st, _, bd = self._call(
             "POST",
             "/api/aging-uploads?async=1",
-            {"file_name": "bulk_350.csv", "csv_text": "\n".join(rows_csv), "async": True},
+            {"file_name": "bulk_350.csv", "client_id": 1, "csv_text": "\n".join(rows_csv), "async": True},
         )
         self.assertEqual(st, 202)
         job_id = json.loads(bd)["job_id"]
@@ -838,6 +847,8 @@ class ControlTowerTests(unittest.TestCase):
         self.assertLess(fn_block.index('"90+"'), fn_block.index('"61-90"'))
         self.assertLess(fn_block.index('"61-90"'), fn_block.index('"31-60"'))
         self.assertLess(fn_block.index('"31-60"'), fn_block.index('"0-30"'))
+        self.assertIn("requireSelectedUploadClient", app_js)
+        self.assertIn("Select a Client (Required)", app_js)
 
 
 if __name__ == "__main__":

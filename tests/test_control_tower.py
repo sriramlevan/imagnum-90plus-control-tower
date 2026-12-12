@@ -825,6 +825,20 @@ class ControlTowerTests(unittest.TestCase):
         self.assertIn("delete-selected-claims-btn", app_js)
         self.assertIn("act-del-claim", app_js)
 
+    def test_aging_bucket_tab_order_consistent(self) -> None:
+        app_js = (Path(__file__).resolve().parents[1] / "static" / "js" / "app.js").read_text(encoding="utf-8")
+        help_js = (Path(__file__).resolve().parents[1] / "static" / "js" / "help.js").read_text(encoding="utf-8")
+        self.assertIn("buildAgingBucketTabs", app_js)
+        self.assertIn("90+, 61-90, 31-60, and 0-30", app_js)
+        self.assertIn("90+, 61-90, 31-60, and 0-30", help_js)
+        self.assertNotIn("90+, 31-60, 61-90", app_js)
+        self.assertNotIn("90+, 31-60, 61-90", help_js)
+        fn_start = app_js.index("function buildAgingBucketTabs")
+        fn_block = app_js[fn_start : fn_start + 700]
+        self.assertLess(fn_block.index('"90+"'), fn_block.index('"61-90"'))
+        self.assertLess(fn_block.index('"61-90"'), fn_block.index('"31-60"'))
+        self.assertLess(fn_block.index('"31-60"'), fn_block.index('"0-30"'))
+
 
 if __name__ == "__main__":
     unittest.main()

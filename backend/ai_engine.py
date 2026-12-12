@@ -511,80 +511,442 @@ def draft_ai_finding_email(
     }
 
 
+def _matches_bucket_filter(claim: Dict[str, Any], bucket_filter: str) -> bool:
+    if not bucket_filter:
+        return True
+    days = int(claim.get("aging_days") or 0)
+    b = (claim.get("aging_bucket") or "").strip()
+    if bucket_filter == "90+":
+        return days > 90
+    if bucket_filter == "<90":
+        return days <= 90
+    return b == bucket_filter
+
+
+def _detect_bucket_in_question(q: str) -> str:
+    import re
+
+    if re.search(r"\b180\+|over 180|above 180\b", q):
+        return "180+"
+    if "121-180" in q or "121 to 180" in q:
+        return "121-180"
+    if "91-120" in q or "91 to 120" in q:
+        return "91-120"
+    if "61-90" in q or "61 to 90" in q:
+        return "61-90"
+    if "31-60" in q or "31 to 60" in q:
+        return "31-60"
+    if "0-30" in q or "0 to 30" in q:
+        return "0-30"
+    if "under 90" in q or "<90" in q or "less than 90" in q:
+        return "<90"
+    if "90+" in q or "over 90" in q or "above 90" in q or ">90" in q:
+        return "90+"
+    return ""
+
+
+def _summarize_claims_slice(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
+    total_ar = sum(float(c.get("claim_balance") or 0.0) for c in rows)
+    claims_90 = [c for c in rows if int(c.get("aging_days") or 0) > 90]
+    ar_90 = sum(float(c.get("claim_balance") or 0.0) for c in claims_90)
+    pct_90 = round((ar_90 / total_ar * 100.0), 2) if total_ar > 0 else 0.0
+    yta = [c for c in rows if is_yet_to_address(c.get("status_code") or "")]
+    tfl_ex = [c for c in rows if c.get("exceeding_tfl")]
+    tfl_nr = [c for c in rows if c.get("nearing_tfl") and not c.get("exceeding_tfl")]
+    top_payers: Dict[str, float] = {}
+    top_statuses: Dict[str, float] = {}
+    for c in rows:
+        bal = float(c.get("claim_balance") or 0.0)
+        p = c.get("payer") or "Unknown"
+        sc = c.get("status_code") or "Unspecified"
+        top_payers[p] = top_payers.get(p, 0.0) + bal
+        top_statuses[sc] = top_statuses.get(sc, 0.0) + bal
+    return {
+        "count": len(rows),
+        "total_ar": total_ar,
+        "count_90": len(claims_90),
+        "ar_90": ar_90,
+        "pct_90": pct_90,
+        "yta_count": len(yta),
+        "yta_ar": sum(float(c.get("claim_balance") or 0.0) for c in yta),
+        "tfl_exceeded_count": len(tfl_ex),
+        "tfl_nearing_count": len(tfl_nr),
+        "top_payers": sorted(top_payers.items(), key=lambda x: x[1], reverse=True)[:5],
+        "top_statuses": sorted(top_statuses.items(), key=lambda x: x[1], reverse=True)[:5],
+    }
+
+
+def _format_claim_bullet(c: Dict[str, Any]) -> str:
+    sc = score_claim(c)
+    tfl_txt = (
+        f"TFL EXCEEDED ({abs(int(c.get('tfl_days_remaining') or 0))}d)"
+        if c.get("exceeding_tfl")
+        else (f"{int(c.get('tfl_days_remaining') or 0)}d to TFL" if c.get("nearing_tfl") else f"{c.get('aging_days')}d ({c.get('aging_bucket')})")
+    )
+    return (
+        f"- **{c['claim_id']}** ({c['client_name']} | {c['payer']}): **${float(c['claim_balance']):,.2f}** • "
+        f"{tfl_txt} • Status: `{c['status_code']}` • Next: `{sc['ai_action_code']}`"
+    )
+
+
 def answer_ai_query(conn: sqlite3.Connection, question: str, filters: Dict[str, Any]) -> Dict[str, Any]:
-    """Answer user's natural-language Control Tower question grounded in live SQLite data."""
-    q = (question or "").strip().lower()
+    """Answer user's natural-language Control Tower question grounded in live DB data."""
+    import re
+
+    raw_q = (question or "").strip()
+    q = raw_q.lower()
+    tokens = {t.lower() for t in re.findall(r"[A-Za-z0-9._/\-#+]+", raw_q) if len(t) >= 2}
+
+    where_sql, params = build_claim_where(filters)
+    all_claims = [
+        dict(r)
+        for r in conn.execute(
+            f"""
+            SELECT c.*, cl.client_name, cl.client_code, cl.target_90_pct, cl.high_dollar_threshold, cl.ops_manager
+            FROM claims c
+            JOIN clients cl ON c.client_id = cl.id
+            WHERE {where_sql}
+            """,
+            params,
+        ).fetchall()
+    ]
     recs = generate_ai_recommendations(conn, filters)
     ps = recs["portfolio_summary"]
+    bucket_hint = _detect_bucket_in_question(q)
 
-    if "email" in q or "draft" in q or "escalat" in q:
-        top = recs["top_claim_recommendations"][0] if recs["top_claim_recommendations"] else None
-        if top:
+    # 1. Exact Claim ID / MRN lookup
+    exact_claims = [
+        c
+        for c in all_claims
+        if c["claim_id"].lower() in tokens
+        or (c.get("mrn_chart") and c["mrn_chart"].lower() in tokens)
+        or (len(c["claim_id"]) >= 4 and c["claim_id"].lower() in q)
+        or (c.get("mrn_chart") and len(c["mrn_chart"]) >= 4 and c["mrn_chart"].lower() in q)
+    ]
+
+    # 2. Email escalation draft request
+    if any(w in q for w in ("email", "draft", "write")) and any(w in q for w in ("escalat", "email", "mail", "draft", "payer")):
+        target = exact_claims[0] if exact_claims else (recs["top_claim_recommendations"][0] if recs["top_claim_recommendations"] else None)
+        if target:
+            sc = score_claim(target)
             draft = draft_ai_escalation_email(
-                top["client_name"],
-                top["payer"],
-                top["claim_id"],
-                float(top["claim_balance"]),
-                top["status_code"],
-                int(top["tfl_days_remaining"]),
-                bool(top["nearing_tfl"]),
-                bool(top["exceeding_tfl"]),
+                target["client_name"],
+                target["payer"],
+                target["claim_id"],
+                float(target["claim_balance"]),
+                target["status_code"],
+                int(target["tfl_days_remaining"]),
+                bool(target["nearing_tfl"]),
+                bool(target["exceeding_tfl"]),
             )
             return {
                 "answer": (
-                    f"I generated an AI escalation draft for the highest-risk claim **{top['claim_id']}** "
-                    f"({top['client_name']} — {top['payer']}, **${top['claim_balance']:,.2f}**, AI Score {top['ai_score']}/100):\n\n"
+                    f"AI escalation draft for **{target['claim_id']}** ({target['client_name']} — {target['payer']}, "
+                    f"**${float(target['claim_balance']):,.2f}**, AI Score {sc['ai_score']}/100):\n\n"
                     f"**Subject:** {draft['subject']}\n\n{draft['body']}"
                 ),
                 "suggested_module": "escalations",
                 "draft_email": draft,
             }
 
-    if "tfl" in q or "timely" in q or "filing" in q:
-        tfl_claims = [c for c in recs["top_claim_recommendations"] if c["nearing_tfl"] or c["exceeding_tfl"]][:5]
-        lines = [
-            f"- **{c['claim_id']}** ({c['client_name']}, {c['payer']}): **${c['claim_balance']:,.2f}** — "
-            + ("EXCEEDED TFL" if c["exceeding_tfl"] else f"{c['tfl_days_remaining']}d to TFL")
-            + f" -> *{c['ai_action_code']}*"
-            for c in tfl_claims
-        ]
+    # 3. Direct Visit/Claim # or MRN lookup response
+    if exact_claims:
+        if len(exact_claims) == 1:
+            c = exact_claims[0]
+            sc = score_claim(c)
+            tfl_desc = (
+                c.get("tfl_status")
+                or ("TFL Exceeded" if c.get("exceeding_tfl") else ("Nearing TFL" if c.get("nearing_tfl") else "Within TFL"))
+            )
+            cpt_part = f" | CPT: `{c['cpt_code']}`" if c.get("cpt_code") else ""
+            worked = c.get("worked_by") or "Unassigned"
+            return {
+                "answer": (
+                    f"**Claim {c['claim_id']}** ({c['client_code']} — {c['client_name']}):\n"
+                    f"- **MRN / Chart #:** {c.get('mrn_chart') or 'N/A'}{cpt_part}\n"
+                    f"- **Payer / Location:** {c['payer']} | {c.get('location') or 'N/A'}\n"
+                    f"- **DOS / Aging:** {c.get('dos') or 'N/A'} • **{c['aging_days']}d** (`{c['aging_bucket']}`)\n"
+                    f"- **Claim Balance:** **${float(c['claim_balance']):,.2f}**\n"
+                    f"- **Status / Action Code:** `{c['status_code']}` | `{c.get('action_code') or 'None'}`\n"
+                    f"- **Inventory Status / Worked By:** {c.get('inventory_status')} | {worked}\n"
+                    f"- **TFL Status:** {tfl_desc} (Limit: {c.get('tfl_limit') or 180}d, Remaining: {c.get('tfl_days_remaining')}d)\n"
+                    f"- **AI Score & Next Action:** **{sc['ai_score']}/100** -> `{sc['ai_action_code']}` ({sc['ai_recommendation']})"
+                ),
+                "suggested_module": "priority_queue",
+            }
+        s = _summarize_claims_slice(exact_claims)
+        lines = [_format_claim_bullet(c) for c in sorted(exact_claims, key=lambda x: float(x["claim_balance"]), reverse=True)[:5]]
         return {
             "answer": (
-                f"Top Timely Filing risks in the current scope:\n" + ("\n".join(lines) if lines else "No TFL-flagged claims in current filter.")
+                f"Found **{s['count']}** matching claim(s) totaling **${s['total_ar']:,.2f}** "
+                f"(**${s['ar_90']:,.2f}** in 90+ AR across {s['count_90']} claims):\n" + "\n".join(lines)
             ),
-            "suggested_module": "nearing_tfl",
+            "suggested_module": "priority_queue",
         }
 
-    if "client" in q or "5%" in q or "target" in q or "above" in q:
-        top_clients = recs["clients_above_target"][:5]
-        lines = [
-            f"- **{c['client_name']}**: **{c['pct_90_plus']}%** 90+ AR (Gap to 5%: **${c['gap_to_target']:,.0f}**)"
-            for c in top_clients
-        ]
+    # 4. CPT Code match in question
+    cpt_hits = [
+        c
+        for c in all_claims
+        if c.get("cpt_code") and any(part.strip().lower() in tokens for part in str(c["cpt_code"]).split(",") if part.strip())
+    ]
+    if cpt_hits:
+        scoped = [c for c in cpt_hits if _matches_bucket_filter(c, bucket_hint)]
+        s = _summarize_claims_slice(scoped)
+        lines = [_format_claim_bullet(c) for c in sorted(scoped, key=lambda x: float(x["claim_balance"]), reverse=True)[:5]]
         return {
             "answer": (
-                f"**{ps['clients_above_target_count']}** clients in this view are above the 5.0% 90+ AR target. "
-                f"Overall 90+ AR is **{ps['pct_90_plus']}%** (${ps['ar_90_plus']:,.0f}). Top leverage clients:\n"
-                + ("\n".join(lines) if lines else "All filtered clients are under 5%!")
+                f"Claims matching that CPT code{' in ' + bucket_hint if bucket_hint else ''}: "
+                f"**{s['count']}** claims totaling **${s['total_ar']:,.2f}** (**${s['ar_90']:,.2f}** in 90+ AR, **{s['pct_90']}%**):\n"
+                + ("\n".join(lines) if lines else "No open claims found.")
+            ),
+            "suggested_module": "priority_queue",
+        }
+
+    # 5. Client name / code match (skip generic word "client")
+    clients_in_db = [dict(r) for r in conn.execute("SELECT id, client_code, client_name, target_90_pct, high_dollar_threshold FROM clients").fetchall()]
+    matched_clients = [
+        cl
+        for cl in clients_in_db
+        if (cl["client_code"].lower() in tokens)
+        or (len(cl["client_name"]) >= 3 and cl["client_name"].lower() in q)
+        or any(len(w) >= 4 and w.lower() in tokens for w in cl["client_name"].split())
+    ]
+    if matched_clients and not any(w in q for w in ("all client", "above 5%", "above target", "which client")):
+        cl = matched_clients[0]
+        cl_claims = [c for c in all_claims if int(c["client_id"]) == int(cl["id"]) and _matches_bucket_filter(c, bucket_hint)]
+        s = _summarize_claims_slice(cl_claims)
+        target = float(cl["target_90_pct"] or 5.0)
+        gap = max(0.0, s["ar_90"] - (s["total_ar"] * (target / 100.0)))
+        payer_str = ", ".join(f"{p} (${amt:,.0f})" for p, amt in s["top_payers"][:3]) or "None"
+        top_lines = [_format_claim_bullet(c) for c in sorted(cl_claims, key=lambda x: float(x["claim_balance"]), reverse=True)[:4]]
+        return {
+            "answer": (
+                f"**{cl['client_code']} — {cl['client_name']}**{' (' + bucket_hint + ')' if bucket_hint else ''}:\n"
+                f"- **Open Claims / Total AR:** **{s['count']}** claims | **${s['total_ar']:,.2f}**\n"
+                f"- **90+ AR / %:** **${s['ar_90']:,.2f}** (**{s['pct_90']}%**, {s['count_90']} claims | Target <= {target:.1f}%, Gap: **${gap:,.2f}**)\n"
+                f"- **No Touch (Yet to address):** **{s['yta_count']}** claims (**${s['yta_ar']:,.2f}**)\n"
+                f"- **TFL Risk:** **{s['tfl_exceeded_count']}** Exceeded, **{s['tfl_nearing_count']}** Nearing\n"
+                f"- **Top Payers:** {payer_str}\n"
+                + ("**Highest Balance Claims:**\n" + "\n".join(top_lines) if top_lines else "No open claims for this client.")
             ),
             "suggested_module": "leadership",
         }
 
-    if "no touch" in q or "unworked" in q or "assign" in q:
-        nt_claims = [c for c in recs["top_claim_recommendations"] if c["inventory_status"] == "No Touch" or not c["worked_by"]][:5]
-        lines = [
-            f"- **{c['claim_id']}** ({c['client_name']}): **${c['claim_balance']:,.2f}** ({c['aging_days']}d) — {c['ai_recommendation']}"
-            for c in nt_claims
-        ]
+    # 6. Specific Payer name match in question
+    distinct_payers = sorted({c["payer"] for c in all_claims if c.get("payer")})
+    matched_payers = [
+        p
+        for p in distinct_payers
+        if (len(p) >= 3 and p.lower() in q) or any(len(w) >= 4 and w.lower() in tokens for w in p.split())
+    ]
+    if matched_payers:
+        p_set = set(matched_payers)
+        p_claims = [c for c in all_claims if c["payer"] in p_set and _matches_bucket_filter(c, bucket_hint)]
+        s = _summarize_claims_slice(p_claims)
+        top_lines = [_format_claim_bullet(c) for c in sorted(p_claims, key=lambda x: float(x["claim_balance"]), reverse=True)[:5]]
         return {
             "answer": (
-                "Highest-priority **No Touch** claims recommended for immediate analyst assignment:\n"
-                + ("\n".join(lines) if lines else "No unworked claims match the current filter.")
+                f"**Payer Analysis: {', '.join(matched_payers)}**{' (' + bucket_hint + ')' if bucket_hint else ''}:\n"
+                f"- **Open Claims / Total AR:** **{s['count']}** claims | **${s['total_ar']:,.2f}**\n"
+                f"- **90+ AR:** **${s['ar_90']:,.2f}** (**{s['pct_90']}%**, {s['count_90']} claims)\n"
+                f"- **Yet to address / TFL Risk:** **{s['yta_count']}** Yet to address (**${s['yta_ar']:,.2f}**) • "
+                f"**{s['tfl_exceeded_count']}** TFL Exceeded, **{s['tfl_nearing_count']}** Nearing TFL\n"
+                + ("**Top Claims:**\n" + "\n".join(top_lines) if top_lines else "No open claims match this payer.")
+            ),
+            "suggested_module": "top_payers",
+        }
+
+    # 7. Specific Status Code match in question
+    distinct_statuses = sorted({c["status_code"] for c in all_claims if c.get("status_code") and not is_yet_to_address(c["status_code"])})
+    matched_statuses = [sc for sc in distinct_statuses if len(sc) >= 4 and (sc.lower() in q or sc.split()[0].lower() in tokens)]
+    if matched_statuses:
+        s_set = set(matched_statuses)
+        sc_claims = [c for c in all_claims if c["status_code"] in s_set and _matches_bucket_filter(c, bucket_hint)]
+        s = _summarize_claims_slice(sc_claims)
+        top_lines = [_format_claim_bullet(c) for c in sorted(sc_claims, key=lambda x: float(x["claim_balance"]), reverse=True)[:5]]
+        return {
+            "answer": (
+                f"**Status Code Analysis ({', '.join(matched_statuses[:3])})**:\n"
+                f"- **{s['count']}** claims totaling **${s['total_ar']:,.2f}** (**${s['ar_90']:,.2f}** in 90+ AR)\n"
+                + ("\n".join(top_lines) if top_lines else "No open claims found.")
+            ),
+            "suggested_module": "priority_queue",
+        }
+
+    # 8. Timely Filing (TFL) summary across ALL claims
+    if any(w in q for w in ("tfl", "timely", "filing", "expir")):
+        scoped = [c for c in all_claims if _matches_bucket_filter(c, bucket_hint)]
+        ex_nf = [c for c in scoped if c.get("exceeding_tfl") and is_yet_to_address(c.get("status_code") or "")]
+        ex_fu = [c for c in scoped if c.get("exceeding_tfl") and not is_yet_to_address(c.get("status_code") or "")]
+        nr_nf = [c for c in scoped if c.get("nearing_tfl") and not c.get("exceeding_tfl") and is_yet_to_address(c.get("status_code") or "")]
+        nr_fu = [c for c in scoped if c.get("nearing_tfl") and not c.get("exceeding_tfl") and not is_yet_to_address(c.get("status_code") or "")]
+        urgent = sorted(ex_nf + ex_fu + nr_nf + nr_fu, key=lambda x: (0 if x.get("exceeding_tfl") else 1, -float(x["claim_balance"])))[:5]
+        return {
+            "answer": (
+                f"**TFL Exceeded & Nearing TFL Breakdown**{' (' + bucket_hint + ')' if bucket_hint else ''}:\n"
+                f"- **TFL Exceeded (No followup happen):** **{len(ex_nf)}** claims (**${sum(float(c['claim_balance']) for c in ex_nf):,.2f}**)\n"
+                f"- **TFL Exceeded (Already followup happen):** **{len(ex_fu)}** claims (**${sum(float(c['claim_balance']) for c in ex_fu):,.2f}**)\n"
+                f"- **Nearing TFL <=15d (No followup happen):** **{len(nr_nf)}** claims (**${sum(float(c['claim_balance']) for c in nr_nf):,.2f}**)\n"
+                f"- **Nearing TFL <=15d (Already followup happen):** **{len(nr_fu)}** claims (**${sum(float(c['claim_balance']) for c in nr_fu):,.2f}**)\n"
+                + ("\n**Most Urgent TFL Claims:**\n" + "\n".join(_format_claim_bullet(c) for c in urgent) if urgent else "\nNo TFL-flagged claims in current scope.")
+            ),
+            "suggested_module": "nearing_tfl",
+        }
+
+    # 9. High Dollar Inventory ("Yet to address" & >= threshold)
+    if any(w in q for w in ("high dollar", "high-dollar", "highest balance", "largest claim", "biggest claim")):
+        scoped = [c for c in all_claims if _matches_bucket_filter(c, bucket_hint)]
+        hd = [
+            c
+            for c in scoped
+            if is_yet_to_address(c.get("status_code") or "")
+            and float(c.get("claim_balance") or 0.0) >= float(c.get("high_dollar_threshold") or 5000.0)
+        ]
+        hd.sort(key=lambda x: float(x["claim_balance"]), reverse=True)
+        tot_hd = sum(float(c["claim_balance"]) for c in hd)
+        return {
+            "answer": (
+                f"**High Dollar Inventory** (`Yet to address` >= client threshold{' in ' + bucket_hint if bucket_hint else ''}): "
+                f"**{len(hd)}** claims totaling **${tot_hd:,.2f}**\n"
+                + ("\n".join(_format_claim_bullet(c) for c in hd[:5]) if hd else "No High Dollar claims match current filters.")
+            ),
+            "suggested_module": "high_dollar",
+        }
+
+    # 10. No Touch Inventory ("Yet to address" only)
+    if any(w in q for w in ("no touch", "no-touch", "unworked", "yet to address", "untouched", "assign")):
+        scoped = [c for c in all_claims if _matches_bucket_filter(c, bucket_hint)]
+        nt = [c for c in scoped if is_yet_to_address(c.get("status_code") or "")]
+        nt.sort(key=lambda x: (int(x["aging_days"]), float(x["claim_balance"])), reverse=True)
+        nt_90 = [c for c in nt if int(c["aging_days"]) > 90]
+        return {
+            "answer": (
+                f"**No Touch Inventory** (`Status Code = Yet to address`{' in ' + bucket_hint if bucket_hint else ''}):\n"
+                f"- **Total No Touch:** **{len(nt)}** claims (**${sum(float(c['claim_balance']) for c in nt):,.2f}**)\n"
+                f"- **90+ No Touch:** **{len(nt_90)}** claims (**${sum(float(c['claim_balance']) for c in nt_90):,.2f}**)\n"
+                + ("\n**Top Priority No-Touch Claims:**\n" + "\n".join(_format_claim_bullet(c) for c in nt[:5]) if nt else "\nNo unworked claims match the current filter.")
             ),
             "suggested_module": "no_touch",
         }
 
-    # Default executive synthesis
+    # 11. Top Payers / Insurance breakdown
+    if any(w in q for w in ("payer", "insurance", "insurer", "carrier")):
+        scoped = [c for c in all_claims if _matches_bucket_filter(c, bucket_hint)]
+        pmap: Dict[str, Dict[str, Any]] = {}
+        for c in scoped:
+            p = c.get("payer") or "Unknown"
+            entry = pmap.setdefault(p, {"payer": p, "cnt": 0, "bal": 0.0, "bal_90": 0.0, "yta": 0})
+            b = float(c["claim_balance"])
+            entry["cnt"] += 1
+            entry["bal"] += b
+            if int(c["aging_days"]) > 90:
+                entry["bal_90"] += b
+            if is_yet_to_address(c.get("status_code") or ""):
+                entry["yta"] += 1
+        top_p = sorted(pmap.values(), key=lambda x: x["bal"], reverse=True)[:10]
+        lines = [
+            f"- **#{i}. {p['payer']}**: **${p['bal']:,.2f}** ({p['cnt']} claims | 90+: **${p['bal_90']:,.2f}** | {p['yta']} Yet to address)"
+            for i, p in enumerate(top_p, start=1)
+        ]
+        return {
+            "answer": (
+                f"**Top Insurance Payers by Claim Balance**{' (' + bucket_hint + ')' if bucket_hint else ''}:\n"
+                + ("\n".join(lines) if lines else "No payer claims match current filters.")
+            ),
+            "suggested_module": "top_payers",
+        }
+
+    # 12. Governance Modules: Findings / RCAs / Actions / Recoveries / Escalations / Weekly Compare
+    if any(w in q for w in ("finding", "team leader", "reminder")):
+        f_rows = [dict(r) for r in conn.execute("SELECT finding_code, title, severity, status, ar_impact, COALESCE(team_leader, owner) AS tl FROM findings ORDER BY id DESC").fetchall()]
+        open_f = [f for f in f_rows if f["status"] not in ("Completed", "Resolved")]
+        comp_f = [f for f in f_rows if f["status"] in ("Completed", "Resolved")]
+        lines = [f"- **{f['finding_code']}** ({f['tl'] or 'Unassigned'}): {f['title']} — **${float(f['ar_impact'] or 0):,.2f}** [{f['status']}]" for f in open_f[:5]]
+        return {
+            "answer": (
+                f"**Findings Management Summary:** **{len(open_f)}** open findings (**${sum(float(f['ar_impact'] or 0) for f in open_f):,.2f}** AR impact), "
+                f"**{len(comp_f)}** completed.\n" + ("\n".join(lines) if lines else "No open findings right now.")
+            ),
+            "suggested_module": "findings",
+        }
+
+    if any(w in q for w in ("recover", "collect")):
+        r_row = conn.execute("SELECT COUNT(*) AS cnt, COALESCE(SUM(expected_amount),0) AS exp_a, COALESCE(SUM(recovered_amount),0) AS rec_a FROM recoveries").fetchone()
+        exp_a, rec_a = float(r_row["exp_a"]), float(r_row["rec_a"])
+        pct_r = round((rec_a / exp_a * 100.0), 1) if exp_a > 0 else 0.0
+        return {
+            "answer": (
+                f"**Recovery Tracker:** **{r_row['cnt']}** posted recovery entries totaling **${rec_a:,.2f}** collected "
+                f"against **${exp_a:,.2f}** expected (**{pct_r}%** recovery rate)."
+            ),
+            "suggested_module": "recoveries",
+        }
+
+    if any(w in q for w in ("status", "denial", "reason")):
+        scoped = [c for c in all_claims if _matches_bucket_filter(c, bucket_hint)]
+        smap: Dict[str, Dict[str, Any]] = {}
+        for c in scoped:
+            sc = c.get("status_code") or "Unspecified"
+            e = smap.setdefault(sc, {"sc": sc, "cnt": 0, "bal": 0.0, "bal_90": 0.0})
+            e["cnt"] += 1
+            e["bal"] += float(c["claim_balance"])
+            if int(c["aging_days"]) > 90:
+                e["bal_90"] += float(c["claim_balance"])
+        top_s = sorted(smap.values(), key=lambda x: x["bal"], reverse=True)[:8]
+        lines = [f"- **{x['sc']}**: {x['cnt']} claims — **${x['bal']:,.2f}** (90+: **${x['bal_90']:,.2f}**)" for x in top_s]
+        return {
+            "answer": (
+                f"**Top Status / Denial Codes**{' (' + bucket_hint + ')' if bucket_hint else ''}:\n"
+                + ("\n".join(lines) if lines else "No matching claims.")
+            ),
+            "suggested_module": "priority_queue",
+        }
+
+    # 13. Aging Bucket / Count / Breakdown questions
+    if bucket_hint or any(w in q for w in ("bucket", "breakdown", "aging", "how many claim", "count")):
+        order_keys = [("90+", lambda c: int(c["aging_days"]) > 90), ("61-90", lambda c: c.get("aging_bucket") == "61-90"), ("31-60", lambda c: c.get("aging_bucket") == "31-60"), ("0-30", lambda c: c.get("aging_bucket") == "0-30")]
+        if bucket_hint:
+            scoped = [c for c in all_claims if _matches_bucket_filter(c, bucket_hint)]
+            s = _summarize_claims_slice(scoped)
+            top_lines = [_format_claim_bullet(c) for c in sorted(scoped, key=lambda x: float(x["claim_balance"]), reverse=True)[:5]]
+            return {
+                "answer": (
+                    f"**Bucket {bucket_hint} Summary:** **{s['count']}** claims totaling **${s['total_ar']:,.2f}** "
+                    f"(**{s['yta_count']}** Yet to address: **${s['yta_ar']:,.2f}**).\n"
+                    + ("\n**Top Claims:**\n" + "\n".join(top_lines) if top_lines else "")
+                ),
+                "suggested_module": "priority_queue",
+            }
+        lines = []
+        for label, pred in order_keys:
+            sub = [c for c in all_claims if pred(c)]
+            lines.append(f"- **{label}**: **{len(sub)}** claims — **${sum(float(c['claim_balance']) for c in sub):,.2f}**")
+        return {
+            "answer": (
+                f"**Aging Bucket Breakdown** (**{len(all_claims)}** open claims | **${ps['total_ar']:,.2f}** Total AR | **{ps['pct_90_plus']}%** 90+):\n"
+                + "\n".join(lines)
+            ),
+            "suggested_module": "priority_queue",
+        }
+
+    # 14. Clients >5% target
+    if any(w in q for w in ("client", "5%", "target", "above", "compliance")):
+        top_clients = recs["clients_above_target"][:8]
+        lines = [
+            f"- **{c['client_name']}**: **{c['pct_90_plus']}%** 90+ AR (${c['ar_90_plus']:,.2f} / ${c['total_ar']:,.2f} • Gap to 5.0%: **${c['gap_to_target']:,.2f}**)"
+            for c in top_clients
+        ]
+        return {
+            "answer": (
+                f"**{ps['clients_above_target_count']}** client(s) in this view are above the 5.0% 90+ AR target. "
+                f"Overall 90+ AR is **{ps['pct_90_plus']}%** (${ps['ar_90_plus']:,.2f} of ${ps['total_ar']:,.2f}).\n"
+                + ("\n".join(lines) if lines else "All filtered clients are currently under the 5.0% target!")
+            ),
+            "suggested_module": "leadership",
+        }
+
+    # 15. Default Executive Synthesis
     top3 = recs["top_claim_recommendations"][:3]
     lines = [
         f"- **{c['claim_id']}** ({c['client_name']} | {c['payer']}): **${c['claim_balance']:,.2f}** • AI Score **{c['ai_score']}** • Next Action: `{c['ai_action_code']}`"
@@ -592,10 +954,11 @@ def answer_ai_query(conn: sqlite3.Connection, question: str, filters: Dict[str, 
     ]
     return {
         "answer": (
-            f"**Control Tower AI Brief:** Current 90+ AR is **{ps['pct_90_plus']}%** (${ps['ar_90_plus']:,.0f} out of ${ps['total_ar']:,.0f}). "
-            f"You need **${ps['gap_to_5_dollars']:,.0f}** in 90+ AR reduction to hit **<5.0%**. "
-            f"Resolving the top 25 AI-ranked claims recovers an estimated **${ps['top_25_est_recovery']:,.0f}**, dropping 90+ AR to **{ps['projected_pct_after_top25']}%**.\n\n"
-            f"**Top 3 Next-Best Actions:**\n" + "\n".join(lines)
+            f"**Control Tower AI Brief:** **{len(all_claims)}** open claims totaling **${ps['total_ar']:,.2f}**; "
+            f"90+ AR is **{ps['pct_90_plus']}%** (**${ps['ar_90_plus']:,.2f}**). "
+            f"Clear **${ps['gap_to_5_dollars']:,.2f}** in 90+ AR to reach **<5.0%**. "
+            f"Resolving the top 25 AI-ranked claims yields an estimated **${ps['top_25_est_recovery']:,.2f}**, projecting 90+ AR to **{ps['projected_pct_after_top25']}%**.\n\n"
+            + (f"**Top 3 Next-Best Actions:**\n" + "\n".join(lines) if lines else "No open high-risk claims currently loaded.")
         ),
         "suggested_module": "dashboard",
     }

@@ -851,6 +851,8 @@ class ControlTowerTests(unittest.TestCase):
         self.assertLess(fn_block.index('"31-60"'), fn_block.index('"0-30"'))
         self.assertIn("requireSelectedUploadClient", app_js)
         self.assertIn("Select a Client (Required)", app_js)
+        self.assertNotIn("${escapeHtml(c.client_code)} — ${escapeHtml(c.client_name)}", app_js)
+        self.assertNotIn("${c.client_code} — ${c.client_name}", app_js)
 
     def test_ai_copilot_exact_answers(self) -> None:
         st, _, bd = self._call("GET", "/api/claims?page_size=5")

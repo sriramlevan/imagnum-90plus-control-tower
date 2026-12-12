@@ -16,9 +16,7 @@ import {
 } from "./charts.js";
 import {
   SECTION_HELP,
-  bindInlineHelpEvents,
   buildHelpModalHtml,
-  renderInlineSectionHelp,
 } from "./help.js";
 
 const VIEW_META = {
@@ -432,10 +430,6 @@ async function renderCurrentView() {
       case "audit":
         await renderAuditTrail(root);
         break;
-    }
-    if (SECTION_HELP[state.currentView]) {
-      root.insertAdjacentHTML("beforeend", renderInlineSectionHelp(state.currentView));
-      bindInlineHelpEvents(root, openSectionHelpModal, state.currentView);
     }
   } catch (err) {
     root.innerHTML = `<div class="card"><h3 style="color:#be123c;margin-top:0">Access / Load Notice</h3><p>${escapeHtml(err.message)}</p></div>`;

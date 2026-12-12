@@ -107,12 +107,28 @@ CREATE TABLE IF NOT EXISTS findings (
     severity VARCHAR(24) NOT NULL,
     ar_impact NUMERIC(12,2) NOT NULL DEFAULT 0,
     owner VARCHAR(100) NOT NULL,
+    team_leader VARCHAR(100) NOT NULL DEFAULT '',
     status VARCHAR(32) NOT NULL DEFAULT 'Open',
     description TEXT,
+    email_subject VARCHAR(240) NOT NULL DEFAULT '',
+    email_body TEXT NOT NULL DEFAULT '',
+    email_triggered_date VARCHAR(32) NOT NULL DEFAULT '',
+    reminder_count INTEGER NOT NULL DEFAULT 0,
+    last_reminder_date VARCHAR(32) NOT NULL DEFAULT '',
+    completed_at VARCHAR(40) NOT NULL DEFAULT '',
+    completed_by VARCHAR(100) NOT NULL DEFAULT '',
     ai_generated SMALLINT NOT NULL DEFAULT 0,
     created_by VARCHAR(100) NOT NULL,
     created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS finding_claims (
+    id SERIAL PRIMARY KEY,
+    finding_id INTEGER NOT NULL REFERENCES findings(id) ON DELETE CASCADE,
+    claim_id VARCHAR(64) NOT NULL,
+    added_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(finding_id, claim_id)
 );
 
 CREATE TABLE IF NOT EXISTS rcas (

@@ -542,13 +542,13 @@ class ControlTowerTests(unittest.TestCase):
         self.assertEqual(up_info["cpt_lines"], 3)
         self.assertEqual(up_info["unique_claims"], 2)
 
-        # Verify 2136492 rolled up into 1 unique claim with summed balance ($4,000), CPT list, 180+ bucket, & long status
+        # Verify 2136492 rolled up into 1 unique claim with summed balance ($4,000), CPT list, 181-365 bucket, & long status
         st, _, cbd = self._call("GET", "/api/claims?search=2136492")
         self.assertEqual(json.loads(cbd)["total"], 1)
         rolled = json.loads(cbd)["claims"][0]
         self.assertEqual(rolled["claim_balance"], 4000.0)
         self.assertEqual(rolled["cpt_code"], "99213, 93000")
-        self.assertEqual(rolled["aging_bucket"], "180+")
+        self.assertEqual(rolled["aging_bucket"], "181-365")
         self.assertEqual(rolled["status_code"], long_status)
 
         # Verify custom Status Code & Action Code dynamically appear in filter options & only CUST-02 enters No Touch / High Dollar
@@ -884,6 +884,25 @@ class ControlTowerTests(unittest.TestCase):
             st, _, qbd = self._call("POST", "/api/ai/query", {"question": prompt})
             self.assertEqual(st, 200)
             self.assertIn(expected, json.loads(qbd)["answer"])
+
+    def test_aging_buckets_include_181_365_and_365_plus(self) -> None:
+        from datetime import date, timedelta
+
+        st, _, bd = self._call("GET", "/api/dashboard")
+        self.assertEqual(st, 200)
+        bucket_names = [b["bucket"] for b in json.loads(bd)["aging_buckets"]]
+        self.assertEqual(bucket_names, ["0-30", "31-60", "61-90", "91-120", "121-180", "181-365", "365+"])
+
+        # Verify 365+ upload + legacy 180+ migration behavior
+        d400 = (date.today() - timedelta(days=400)).strftime("%Y-%m-%d")
+        csv_365 = (
+            "Visit/Claim #,Client Code,MRN / Chart #,Payer,Location,DOS,CPT,Claim Balance,Aging Days,Aging Bucket,Action Code,Status Code,TFL Limit\n"
+            f"OLD-365-1,CLT-001,MRN-365,Aetna,Main Clinic,{d400},99213,5000,400,365+,ESC_PAYER,Yet to address,180\n"
+        )
+        st, _, bd = self._call("POST", "/api/aging-uploads", {"file_name": "old365.csv", "client_id": 1, "csv_text": csv_365})
+        self.assertEqual(st, 201)
+        st, _, cbd = self._call("GET", "/api/claims?search=OLD-365-1")
+        self.assertEqual(json.loads(cbd)["claims"][0]["aging_bucket"], "365+")
 
 
 if __name__ == "__main__":

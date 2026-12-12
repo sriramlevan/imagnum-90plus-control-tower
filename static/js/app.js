@@ -43,8 +43,6 @@ const FILTER_SELECT_IDS = [
   "client_id",
   "payer",
   "aging_bucket",
-  "inventory_status",
-  "priority",
   "tfl_status",
   "location",
   "collector",
@@ -341,10 +339,8 @@ async function loadFilterOptions() {
   fillSelect("f-tfl_status", opts.tfl_statuses || [], (x) => x, (x) => x);
   fillSelect("f-location", opts.locations, (x) => x, (x) => x);
   fillSelect("f-collector", opts.collectors, (x) => x, (x) => x);
-  fillSelect("f-priority", opts.priorities, (x) => x, (x) => x);
   fillSelect("f-status_code", opts.status_codes, (x) => x, (x) => x);
   fillSelect("f-action_code", opts.action_codes, (x) => x, (x) => x);
-  fillSelect("f-inventory_status", opts.inventory_statuses, (x) => x, (x) => x);
 
   const bucketSel = document.getElementById("f-aging_bucket");
   while (bucketSel.options.length > 2) bucketSel.remove(2);

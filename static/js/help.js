@@ -30,7 +30,7 @@ export const SECTION_HELP = {
     title: "Executive Dashboard",
     purpose: "Real-time multi-client command view showing enterprise 90+ AR health, recovery yield, TFL exposure, unworked inventory, and AI Path-to-5% recommendations.",
     logic: [
-      "All KPI cards and charts dynamically respect the Global Control Tower Filters bar (Client, Payer, Aging Bucket, Inventory Status, Priority, TFL Status, Location, Collector, Status Code, Action Code, and Search).",
+      "All KPI cards and charts dynamically respect the Global Control Tower Filters bar (Client, Payer, Aging Bucket, TFL Status, Location, Collector, Status Code, Action Code, and Search).",
       "Base query excludes claims marked Inventory Status = 'Resolved' so closed claims immediately drop out of active AR totals.",
       "High Dollar Claims and No Touch Claims are strictly calculated using Status Code = 'Yet to address' only.",
       "AI Recommendation Engine scores every open 90+, TFL-risk, or high-balance claim from 0–99 across Balance, Aging Days, TFL urgency, and No-Touch decay, then simulates the Top-25 intervention blitz.",

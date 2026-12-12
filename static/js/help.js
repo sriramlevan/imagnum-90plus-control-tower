@@ -128,7 +128,7 @@ export const SECTION_HELP = {
 
   priority_queue: {
     title: "Priority Work Queue",
-    purpose: "Four-bucket operational queue separating active claims into 90+, 31-60, 61-90, and 0-30 aging tabs ordered by balance and AI risk.",
+    purpose: "Four-bucket operational queue separating active claims into 90+, 61-90, 31-60, and 0-30 aging tabs ordered by balance and AI risk.",
     logic: [
       "All 4 tabs calculate live claim counts and dollar balances from open claims matching Global Control Tower Filters.",
       "90+ Claims tab combines Aging Days > 90 (buckets 91-120, 121-180, and 180+).",

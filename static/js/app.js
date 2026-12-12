@@ -24,7 +24,7 @@ import {
 const VIEW_META = {
   dashboard: ["Executive Dashboard", "Real-time multi-client 90+ AR command & AI path-to-5% intelligence"],
   leadership: ["Leadership Dashboard", "100+ client portfolio compliance matrix & Operations Manager scorecards"],
-  priority_queue: ["Priority Work Queue", "Segmented claim workqueues across 90+, 31-60, 61-90, and 0-30 aging buckets"],
+  priority_queue: ["Priority Work Queue", "Segmented claim workqueues across 90+, 61-90, 31-60, and 0-30 aging buckets"],
   top_payers: ["Top 10 Insurance Claims", "Top 10 higher-dollar insurance payers segmented by aging bucket"],
   high_dollar: ["High Dollar Inventory", "Prioritized high-balance claims with AI recovery probability & next-best-action"],
   no_touch: ["No Touch Inventory", "Unworked & unassigned aged claims with bulk triage & auto-routing"],
@@ -948,6 +948,19 @@ function bindWorkqueueEvents(root, claims, refreshFn) {
 }
 
 /* ==================== 2B. PRIORITY WORK QUEUE (4 BUCKET TABS) ==================== */
+function buildAgingBucketTabs(bmap, includeAll = false) {
+  const ordered = [
+    { key: "90+", label: "90+ Claims", badgeClass: "badge-danger", info: bmap["90+"] || { count: 0, balance: 0 } },
+    { key: "61-90", label: "61-90 Claims", badgeClass: "badge-warn", info: bmap["61-90"] || { count: 0, balance: 0 } },
+    { key: "31-60", label: "31-60 Claims", badgeClass: "badge-info", info: bmap["31-60"] || { count: 0, balance: 0 } },
+    { key: "0-30", label: "0-30 Aging Claims", badgeClass: "badge-success", info: bmap["0-30"] || { count: 0, balance: 0 } },
+  ];
+  if (!includeAll) return ordered;
+  const allCnt = Object.values(bmap).reduce((s, x) => s + Number(x.count || 0), 0);
+  const allBal = Object.values(bmap).reduce((s, x) => s + Number(x.balance || 0), 0);
+  return [{ key: "ALL", label: "All Buckets", badgeClass: "badge-ai", info: { count: allCnt, balance: allBal } }, ...ordered];
+}
+
 async function renderPriorityWorkQueue(root) {
   const extraHide = state.hideMovedFindings ? "1" : "";
   const countsQuery = buildQuery({ ...state.filters, hide_moved_findings: extraHide });
@@ -961,25 +974,20 @@ async function renderPriorityWorkQueue(root) {
   const claims = claimsData.claims || [];
   const canEdit = hasPerm("edit_claims");
 
-  const tabs = [
-    { key: "90+", label: "90+ Claims", badgeClass: "badge-danger" },
-    { key: "31-60", label: "31-60 Claims", badgeClass: "badge-info" },
-    { key: "61-90", label: "61-90 Claims", badgeClass: "badge-warn" },
-    { key: "0-30", label: "0-30 Aging Claims", badgeClass: "badge-success" },
-  ];
+  const tabs = buildAgingBucketTabs(buckets, false);
 
   root.innerHTML = `
     <div class="card">
       <div class="card-header">
         <div>
           <h3 class="card-title">Priority Work Queue by Aging Bucket</h3>
-          <div class="card-subtitle">Prioritized by AI Risk Score &amp; Claim Balance across 90+, 31-60, 61-90, and 0-30 buckets</div>
+          <div class="card-subtitle">Prioritized by AI Risk Score &amp; Claim Balance across 90+, 61-90, 31-60, and 0-30 buckets</div>
         </div>
       </div>
       <div class="tab-bar">
         ${tabs
           .map((t) => {
-            const info = buckets[t.key] || { count: 0, balance: 0 };
+            const info = t.info;
             return `
             <button class="tab-btn ${tabKey === t.key ? "active" : ""}" data-pqtab="${t.key}">
               <span>${t.label}</span>
@@ -1019,19 +1027,11 @@ async function renderTopPayerQueue(root) {
   ]);
 
   const bmap = countsData.buckets || {};
-  const allCnt = Object.values(bmap).reduce((s, x) => s + Number(x.count || 0), 0);
-  const allBal = Object.values(bmap).reduce((s, x) => s + Number(x.balance || 0), 0);
   const topPayers = topPayerRes.top_payers || [];
   const claims = claimsData.claims || [];
   const canEdit = hasPerm("edit_claims");
 
-  const tabs = [
-    { key: "ALL", label: "All Buckets", badgeClass: "badge-ai", info: { count: allCnt, balance: allBal } },
-    { key: "90+", label: "90+ Claims", badgeClass: "badge-danger", info: bmap["90+"] || { count: 0, balance: 0 } },
-    { key: "61-90", label: "61-90 Claims", badgeClass: "badge-warn", info: bmap["61-90"] || { count: 0, balance: 0 } },
-    { key: "31-60", label: "31-60 Claims", badgeClass: "badge-info", info: bmap["31-60"] || { count: 0, balance: 0 } },
-    { key: "0-30", label: "0-30 Aging Claims", badgeClass: "badge-success", info: bmap["0-30"] || { count: 0, balance: 0 } },
-  ];
+  const tabs = buildAgingBucketTabs(bmap, true);
 
   root.innerHTML = `
     <div class="card">
@@ -1177,16 +1177,7 @@ async function renderClaimsQueue(root, queueType, heading) {
   const bucketBar =
     isBucketedQueue && secondaryRes?.buckets
       ? (() => {
-          const bmap = secondaryRes.buckets;
-          const allCnt = Object.values(bmap).reduce((s, x) => s + Number(x.count || 0), 0);
-          const allBal = Object.values(bmap).reduce((s, x) => s + Number(x.balance || 0), 0);
-          const qTabs = [
-            { key: "ALL", label: "All Buckets", badgeClass: "badge-ai", info: { count: allCnt, balance: allBal } },
-            { key: "90+", label: "90+ Claims", badgeClass: "badge-danger", info: bmap["90+"] || { count: 0, balance: 0 } },
-            { key: "61-90", label: "61-90 Claims", badgeClass: "badge-warn", info: bmap["61-90"] || { count: 0, balance: 0 } },
-            { key: "31-60", label: "31-60 Claims", badgeClass: "badge-info", info: bmap["31-60"] || { count: 0, balance: 0 } },
-            { key: "0-30", label: "0-30 Aging Claims", badgeClass: "badge-success", info: bmap["0-30"] || { count: 0, balance: 0 } },
-          ];
+          const qTabs = buildAgingBucketTabs(secondaryRes.buckets, true);
           return `
             <div class="tab-bar" style="margin-bottom:10px">
               ${qTabs

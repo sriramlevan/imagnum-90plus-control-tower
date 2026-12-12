@@ -517,20 +517,35 @@ class ControlTowerTests(unittest.TestCase):
         d75 = (td - timedelta(days=75)).strftime("%Y-%m-%d")
         d120 = (td - timedelta(days=120)).strftime("%Y-%m-%d")
 
-        # 1. Custom client-specific Status Code & Action Code are accepted verbatim; only 'Yet to address' drives unworked rules
+        # 1. Custom client-specific Status Code (>80 chars allowed), 181-365 bucket, & multi-CPT rows under same Visit/Claim #
+        d240 = (td - timedelta(days=240)).strftime("%Y-%m-%d")
+        long_status = "Awaiting Payer Review - Extended Denial Reason Note Exceeding Eighty Characters From Real PM Export Report"
         custom_csv = (
-            "Visit/Claim #,Client Code,MRN / Chart #,Payer,Location,DOS,Claim Balance,Aging Days,Aging Bucket,Action Code,Status Code,TFL Limit\n"
-            f"CUST-01,CLT-001,MRN-C01,Aetna,Main Clinic,{d75},9500,75,61-90,CLIENT_CUSTOM_ACT,CLIENT-DENIAL-99,180\n"
-            f"CUST-02,CLT-001,MRN-C02,Aetna,Main Clinic,{d75},9500,75,61-90,,Yet to Address,180\n"
+            "Visit/Claim #,Client Code,MRN / Chart #,Payer,Location,DOS,CPT,Claim Balance,Aging Days,Aging Bucket,Action Code,Status Code,TFL Limit\n"
+            f"2136492,CLT-001,MRN-C01,Aetna,Main Clinic,{d240},99213,1500,240,181-365,CLIENT_CUSTOM_ACT,{long_status},180\n"
+            f"2136492,CLT-001,MRN-C01,Aetna,Main Clinic,{d240},93000,2500,240,181-365,CLIENT_CUSTOM_ACT,{long_status},180\n"
+            f"CUST-02,CLT-001,MRN-C02,Aetna,Main Clinic,{d75},99214,9500,75,61-90,,Yet to Address,180\n"
         )
         st, _, bd = self._call("POST", "/api/aging-uploads", {"file_name": "custom_codes.csv", "csv_text": custom_csv})
         self.assertEqual(st, 201)
-        cust_bid = json.loads(bd)["batch_id"]
+        up_info = json.loads(bd)
+        cust_bid = up_info["batch_id"]
+        self.assertEqual(up_info["cpt_lines"], 3)
+        self.assertEqual(up_info["unique_claims"], 2)
+
+        # Verify 2136492 rolled up into 1 unique claim with summed balance ($4,000), CPT list, 180+ bucket, & long status
+        st, _, cbd = self._call("GET", "/api/claims?search=2136492")
+        self.assertEqual(json.loads(cbd)["total"], 1)
+        rolled = json.loads(cbd)["claims"][0]
+        self.assertEqual(rolled["claim_balance"], 4000.0)
+        self.assertEqual(rolled["cpt_code"], "99213, 93000")
+        self.assertEqual(rolled["aging_bucket"], "180+")
+        self.assertEqual(rolled["status_code"], long_status)
 
         # Verify custom Status Code & Action Code dynamically appear in filter options & only CUST-02 enters No Touch / High Dollar
         st, _, obd = self._call("GET", "/api/filters/options")
         opts = json.loads(obd)
-        self.assertIn("CLIENT-DENIAL-99", opts["status_codes"])
+        self.assertIn(long_status, opts["status_codes"])
         self.assertIn("CLIENT_CUSTOM_ACT", opts["action_codes"])
 
         st, _, ntbd = self._call("GET", "/api/claims?queue=no_touch&search=CUST-")

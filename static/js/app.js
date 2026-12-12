@@ -535,7 +535,7 @@ async function renderExecutiveDashboard(root) {
         ${renderHorizontalBars(data.payer_breakdown, "payer", "ar_90_plus", "#4f46e5")}
       </div>
       <div class="card">
-        <div class="card-header"><h3 class="card-title">Top Denial / Status Codes in 90+ AR</h3></div>
+        <div class="card-header"><h3 class="card-title">Top Status Codes in 90+ AR</h3></div>
         ${renderHorizontalBars(data.status_breakdown, "status_code", "amount", "#e11d48")}
       </div>
     </section>

@@ -38,6 +38,8 @@ html, body {
 
 .num { font-variant-numeric: tabular-nums; }
 .hidden { display: none !important; }
+html.auth-booting #login-screen { display: none !important; }
+html.auth-booting #app-shell { display: flex !important; }
 
 /* Login Screen */
 .login-screen {

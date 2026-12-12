@@ -931,6 +931,8 @@ class ControlTowerTests(unittest.TestCase):
         self.assertIn(".th-sort", styles_css)
         self.assertIn("Top Status Codes in 90+ AR", app_js)
         self.assertNotIn("Top Denial / Status Codes in 90+ AR", app_js)
+        self.assertNotIn("renderInlineSectionHelp", app_js)
+        self.assertIn("openSectionHelpModal", app_js)
 
 
 if __name__ == "__main__":

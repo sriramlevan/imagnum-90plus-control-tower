@@ -188,6 +188,7 @@ html.auth-booting #app-shell { display: flex !important; }
   height: 100vh;
   overflow-y: auto;
   border-right: 1px solid #1e293b;
+  transition: margin-left 0.2s ease, left 0.2s ease;
 }
 
 .brand {
@@ -327,12 +328,22 @@ html.auth-booting #app-shell { display: flex !important; }
 .page-subtitle { font-size: 12px; color: var(--text-muted); }
 
 .mobile-menu-btn {
-  display: none;
-  border: 1px solid var(--border);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid var(--border-strong);
   background: #fff;
+  color: var(--text-main);
+  font-size: 16px;
+  line-height: 1;
   border-radius: 8px;
-  padding: 6px 10px;
+  padding: 7px 10px;
   cursor: pointer;
+  transition: background 0.15s, border-color 0.15s;
+}
+.mobile-menu-btn:hover {
+  background: #f1f5f9;
+  border-color: #94a3b8;
 }
 
 .topbar-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
@@ -793,6 +804,12 @@ tr:hover td { background: #f8fafc; }
   .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .grid-12-7-5, .grid-2, .grid-3 { grid-template-columns: 1fr; }
   .filter-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (min-width: 861px) {
+  .app-shell.sidebar-hidden .sidebar {
+    margin-left: -262px;
+    pointer-events: none;
+  }
 }
 @media (max-width: 860px) {
   .sidebar { position: fixed; left: -270px; z-index: 50; transition: left 0.2s; }

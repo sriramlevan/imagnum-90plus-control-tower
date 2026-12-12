@@ -587,6 +587,112 @@ class ControlTowerTests(unittest.TestCase):
         st, _, bd = self._call("GET", "/api/claims?search=MIST-")
         self.assertEqual(json.loads(bd)["total"], 0)
 
+    def test_top_10_payers_and_move_to_finding_and_weekly_reminders(self) -> None:
+        from datetime import date, timedelta
+
+        # 1. Top 10 Insurance payers ranked descending by total Claim Balance in 90+ bucket
+        st, _, bd = self._call("GET", "/api/claims/top-payers?aging_bucket=90%2B")
+        self.assertEqual(st, 200)
+        tp_res = json.loads(bd)
+        top_payers = tp_res["top_payers"]
+        self.assertGreater(len(top_payers), 0)
+        self.assertLessEqual(len(top_payers), 10)
+        bals = [p["total_balance"] for p in top_payers]
+        self.assertEqual(bals, sorted(bals, reverse=True))
+
+        # Verify queue=top_payers returns claims belonging only to those Top 10 payers
+        st, _, bd = self._call("GET", "/api/claims?queue=top_payers&aging_bucket=90%2B&page_size=20")
+        self.assertEqual(st, 200)
+        tp_claims = json.loads(bd)["claims"]
+        self.assertGreater(len(tp_claims), 0)
+        top_names = {p["payer"] for p in top_payers}
+        self.assertTrue(all(c["payer"] in top_names for c in tp_claims))
+
+        # 2. Select 3 claims and move them to Finding Management assigned to a Team Leader
+        picked = tp_claims[:3]
+        picked_ids = [c["claim_id"] for c in picked]
+        expected_bal = round(sum(float(c["claim_balance"]) for c in picked), 2)
+        st, _, bd = self._call(
+            "POST",
+            "/api/findings/from-claims",
+            {
+                "claim_ids": picked_ids,
+                "title": "Systemic Payer Documentation Hold",
+                "team_leader": "Derek Vance",
+                "category": "Clinical Appeal",
+                "severity": "Critical",
+            },
+        )
+        self.assertEqual(st, 201)
+        mv_res = json.loads(bd)
+        fid = mv_res["id"]
+        f_code = mv_res["finding_code"]
+        self.assertEqual(mv_res["claim_count"], 3)
+        self.assertAlmostEqual(mv_res["ar_impact"], expected_bal, places=2)
+
+        # Claims should now show moved_to_finding=True and finding_code in workqueue API
+        st, _, bd = self._call("GET", f"/api/claims?search={picked_ids[0]}")
+        self.assertEqual(st, 200)
+        flagged = json.loads(bd)["claims"][0]
+        self.assertTrue(flagged["moved_to_finding"])
+        self.assertIn(f_code, flagged["finding_codes"])
+
+        # 3. Generate AI Copy-Paste Email & step through 7-day weekly reminder cadence (1st/2nd/3rd/>3rd)
+        td = date.today()
+        d_trig_8 = (td - timedelta(days=8)).isoformat()
+        st, _, bd = self._call(
+            "POST",
+            "/api/findings/generate-email",
+            {"finding_ids": [fid], "reminder_stage": "initial", "triggered_date": d_trig_8, "record_trigger": True},
+        )
+        self.assertEqual(st, 200)
+        em0 = json.loads(bd)
+        self.assertIn(f_code, em0["subject"])
+        self.assertIn(picked_ids[0], em0["body"])
+        self.assertTrue(em0.get("escalation_code", "").startswith("ESC-"))
+
+        # Verify Finding email is tracked centrally in Email Escalations repository
+        st, _, ebd = self._call("GET", "/api/escalations")
+        self.assertEqual(st, 200)
+        esc_codes = [e["escalation_code"] for e in json.loads(ebd)["escalations"]]
+        self.assertIn(em0["escalation_code"], esc_codes)
+
+        # After 8 days with reminder_count=0 -> Due 1st Reminder
+        st, _, bd = self._call("GET", "/api/findings")
+        f_obj = next(f for f in json.loads(bd)["findings"] if f["id"] == fid)
+        self.assertEqual(f_obj["auto_due_stage"], "1st")
+        self.assertTrue(f_obj["is_reminder_due"])
+
+        # Advance through 1st, 2nd, 3rd, and check >3rd at day 29
+        self._call("POST", "/api/findings/generate-email", {"finding_ids": [fid], "reminder_stage": "1st", "record_trigger": True})
+        self._call("PATCH", f"/api/findings/{fid}", {"email_triggered_date": (td - timedelta(days=15)).isoformat()})
+        st, _, bd = self._call("GET", "/api/findings")
+        f_obj = next(f for f in json.loads(bd)["findings"] if f["id"] == fid)
+        self.assertEqual(f_obj["auto_due_stage"], "2nd")
+
+        self._call("POST", "/api/findings/generate-email", {"finding_ids": [fid], "reminder_stage": "2nd", "record_trigger": True})
+        self._call("PATCH", f"/api/findings/{fid}", {"email_triggered_date": (td - timedelta(days=22)).isoformat()})
+        st, _, bd = self._call("GET", "/api/findings")
+        f_obj = next(f for f in json.loads(bd)["findings"] if f["id"] == fid)
+        self.assertEqual(f_obj["auto_due_stage"], "3rd")
+
+        self._call("POST", "/api/findings/generate-email", {"finding_ids": [fid], "reminder_stage": "3rd", "record_trigger": True})
+        self._call("PATCH", f"/api/findings/{fid}", {"email_triggered_date": (td - timedelta(days=30)).isoformat()})
+        st, _, bd = self._call("GET", "/api/findings")
+        f_obj = next(f for f in json.loads(bd)["findings"] if f["id"] == fid)
+        self.assertEqual(f_obj["auto_due_stage"], "gt3rd")
+        self.assertTrue(f_obj["is_reminder_due"])
+
+        # 4. Mark Completed -> stops reminders & clears active moved_to_finding lock
+        st, _, bd = self._call("POST", "/api/findings/complete", {"finding_ids": [fid]})
+        self.assertEqual(st, 200)
+        self.assertEqual(json.loads(bd)["completed_count"], 1)
+
+        st, _, bd = self._call("GET", "/api/findings")
+        f_done = next(f for f in json.loads(bd)["findings"] if f["id"] == fid)
+        self.assertEqual(f_done["status"], "Completed")
+        self.assertFalse(f_done["is_reminder_due"])
+
 
 if __name__ == "__main__":
     unittest.main()

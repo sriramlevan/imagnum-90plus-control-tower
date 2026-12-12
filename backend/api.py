@@ -1327,7 +1327,18 @@ def handle_api_request(
                 st, ct, bd = _json_resp(400, {"error": "Provide content_base64 or csv_text."})
                 return st, ct, bd, extra_headers
 
-            default_cid = int(data["client_id"]) if data.get("client_id") else None
+            raw_cid = data.get("client_id")
+            if raw_cid in (None, "", 0, "0"):
+                st, ct, bd = _json_resp(400, {"error": "Client selection is required before uploading an aging file."})
+                return st, ct, bd, extra_headers
+            try:
+                default_cid = int(raw_cid)
+            except (TypeError, ValueError):
+                st, ct, bd = _json_resp(400, {"error": "Invalid client selection for upload."})
+                return st, ct, bd, extra_headers
+            if not conn.execute("SELECT id FROM clients WHERE id = ?", (default_cid,)).fetchone():
+                st, ct, bd = _json_resp(400, {"error": "Selected client does not exist in Client Master."})
+                return st, ct, bd, extra_headers
             notes_val = data.get("notes") or ""
             is_async = bool(data.get("async")) or query.get("async", [""])[0] in ("1", "true")
 

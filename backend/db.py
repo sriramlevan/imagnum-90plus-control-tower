@@ -211,6 +211,12 @@ def parse_dos_date(dos_str: str) -> Optional[date]:
             return datetime.strptime(s[:10], fmt).date()
         except ValueError:
             continue
+    try:
+        serial = float(s)
+        if 25000 <= serial <= 75000:
+            return date(1899, 12, 30) + timedelta(days=int(serial))
+    except ValueError:
+        pass
     return None
 
 
@@ -330,6 +336,7 @@ def _init_postgres_schema(conn: Any) -> None:
             provider TEXT NOT NULL,
             location TEXT NOT NULL,
             dos TEXT NOT NULL,
+            cpt_code TEXT NOT NULL DEFAULT '',
             billed_amount DOUBLE PRECISION NOT NULL,
             claim_balance DOUBLE PRECISION NOT NULL,
             aging_days INTEGER NOT NULL,
@@ -350,6 +357,7 @@ def _init_postgres_schema(conn: Any) -> None:
             updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
         )""",
         "ALTER TABLE claims ADD COLUMN IF NOT EXISTS mrn_chart TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE claims ADD COLUMN IF NOT EXISTS cpt_code TEXT NOT NULL DEFAULT ''",
         "ALTER TABLE claims ADD COLUMN IF NOT EXISTS tfl_limit INTEGER NOT NULL DEFAULT 180",
         "ALTER TABLE claims ADD COLUMN IF NOT EXISTS tfl_status TEXT NOT NULL DEFAULT 'Within TFL'",
         "CREATE INDEX IF NOT EXISTS idx_claims_client ON claims(client_id)",
@@ -561,6 +569,7 @@ def init_schema(conn: Any) -> None:
             provider TEXT NOT NULL,
             location TEXT NOT NULL,
             dos TEXT NOT NULL,
+            cpt_code TEXT NOT NULL DEFAULT '',
             billed_amount REAL NOT NULL,
             claim_balance REAL NOT NULL,
             aging_days INTEGER NOT NULL,
@@ -738,6 +747,8 @@ def init_schema(conn: Any) -> None:
     c_cols = {r[1] for r in conn.execute("PRAGMA table_info(claims)").fetchall()}
     if "mrn_chart" not in c_cols:
         conn.execute("ALTER TABLE claims ADD COLUMN mrn_chart TEXT NOT NULL DEFAULT ''")
+    if "cpt_code" not in c_cols:
+        conn.execute("ALTER TABLE claims ADD COLUMN cpt_code TEXT NOT NULL DEFAULT ''")
     if "tfl_limit" not in c_cols:
         conn.execute("ALTER TABLE claims ADD COLUMN tfl_limit INTEGER NOT NULL DEFAULT 180")
     if "tfl_status" not in c_cols:
@@ -1473,8 +1484,8 @@ def build_claim_where(filters: Dict[str, Any], include_resolved: bool = False) -
     if filters.get("search"):
         q = f"%{filters['search'].strip().lower()}%"
         clauses.append(
-            "(LOWER(c.claim_id) LIKE ? OR LOWER(c.mrn_chart) LIKE ? OR LOWER(c.payer) LIKE ? OR LOWER(cl.client_name) LIKE ? OR LOWER(c.status_code) LIKE ? OR LOWER(c.worked_by) LIKE ?)"
+            "(LOWER(c.claim_id) LIKE ? OR LOWER(c.mrn_chart) LIKE ? OR LOWER(c.cpt_code) LIKE ? OR LOWER(c.payer) LIKE ? OR LOWER(cl.client_name) LIKE ? OR LOWER(c.status_code) LIKE ? OR LOWER(c.worked_by) LIKE ?)"
         )
-        params.extend([q, q, q, q, q, q])
+        params.extend([q, q, q, q, q, q, q])
 
     return " AND ".join(clauses), params

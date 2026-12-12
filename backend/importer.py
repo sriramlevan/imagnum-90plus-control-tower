@@ -51,6 +51,12 @@ HEADER_ALIASES: Dict[str, str] = {
     "dos": "dos",
     "dateofservice": "dos",
     "servicedate": "dos",
+    "cpt": "cpt_code",
+    "cptcode": "cpt_code",
+    "cptcodes": "cpt_code",
+    "hcpcs": "cpt_code",
+    "procedure": "cpt_code",
+    "procedurecode": "cpt_code",
     "claimbalance": "claim_balance",
     "balance": "claim_balance",
     "arbalance": "claim_balance",
@@ -75,6 +81,7 @@ TEMPLATE_HEADER_LABELS: List[str] = [
     "Payer",
     "Location",
     "DOS",
+    "CPT",
     "Claim Balance",
     "Aging Days",
     "Aging Bucket",
@@ -259,9 +266,9 @@ def parse_delimited_bytes(data: bytes, file_name: str) -> List[Dict[str, str]]:
 
 def _strict_int(val: Any) -> Optional[int]:
     s = str(val or "").strip().replace(",", "")
-    if not s or not re.fullmatch(r"-?\d+", s):
+    if not s or not re.fullmatch(r"-?\d+(?:\.0+)?", s):
         return None
-    return int(s)
+    return int(float(s))
 
 
 def _strict_float(val: Any) -> Optional[float]:
@@ -269,6 +276,39 @@ def _strict_float(val: Any) -> Optional[float]:
     if not s or not re.fullmatch(r"-?\d+(?:\.\d+)?", s):
         return None
     return float(s)
+
+
+def _validate_aging_bucket(bucket_raw: str, aging_days: Optional[int]) -> Tuple[Optional[str], Optional[str]]:
+    """
+    Validate and normalize PM Aging Bucket labels including 181-365, 365+, 181+, 90+, etc.
+    Returns (canonical_bucket, error_message_if_invalid).
+    """
+    cleaned = re.sub(r"\s*days?\b", "", (bucket_raw or "").strip(), flags=re.IGNORECASE).strip()
+    cleaned_nospace = re.sub(r"\s+", "", cleaned)
+    if not cleaned_nospace:
+        return None, "Value is required."
+
+    # Check open-ended N+ (e.g. 180+, 181+, 365+, 366+, 90+)
+    m_plus = re.fullmatch(r"(\d+)\+", cleaned_nospace)
+    if m_plus:
+        low = int(m_plus.group(1))
+        if aging_days is not None and aging_days < low and not (low == 180 and aging_days >= 180):
+            return None, f"'{bucket_raw}' does not match Aging Days {aging_days} (expected '{bucket_from_days(aging_days)}')."
+        return (bucket_from_days(aging_days) if aging_days is not None else "180+"), None
+
+    # Check range A-B (e.g. 0-30, 31-60, 61-90, 91-120, 121-180, 181-365, 181-360, 91-180)
+    m_range = re.fullmatch(r"(\d+)-(\d+)", cleaned_nospace)
+    if m_range:
+        low, high = int(m_range.group(1)), int(m_range.group(2))
+        if low > high:
+            return None, f"Invalid bucket range '{bucket_raw}'."
+        if aging_days is not None and not (low <= aging_days <= high):
+            return None, f"'{bucket_raw}' does not match Aging Days {aging_days} (expected '{bucket_from_days(aging_days)}')."
+        return (bucket_from_days(aging_days) if aging_days is not None else bucket_from_days(high)), None
+
+    return None, (
+        f"Invalid value '{bucket_raw}'. Use standard buckets (0-30, 31-60, 61-90, 91-120, 121-180, 180+, 181-365, 365+)."
+    )
 
 
 def _validate_and_prepare_rows(
@@ -299,7 +339,7 @@ def _validate_and_prepare_rows(
     if unsupported_headers:
         errors.append(
             f"Header validation error — unsupported/unrelated column(s): {', '.join(unsupported_headers)}. "
-            f"Allowed 12-column template: {', '.join(TEMPLATE_HEADER_LABELS)}."
+            f"Allowed 13-column template: {', '.join(TEMPLATE_HEADER_LABELS)}."
         )
 
     missing_fields = [f for f in REQUIRED_TEMPLATE_FIELDS if f not in mapped_fields]
@@ -339,8 +379,7 @@ def _validate_and_prepare_rows(
 
     bucket_lookup = {b.strip().lower(): b for b in AGING_BUCKETS}
 
-    seen_claim_ids: Dict[str, int] = {}
-    prepared: List[Dict[str, Any]] = []
+    grouped_lines: Dict[str, List[Dict[str, Any]]] = {}
 
     for idx, raw in enumerate(raw_rows, start=2):
         norm: Dict[str, str] = {}
@@ -355,7 +394,7 @@ def _validate_and_prepare_rows(
 
         row_errs: List[str] = []
 
-        # 1. Visit/Claim #
+        # 1. Visit/Claim # (multiple CPT lines allowed per Visit/Claim #; consolidated below)
         claim_id = norm.get("claim_id", "")
         if not claim_id:
             row_errs.append(f"Row {idx} [Visit/Claim #]: Value is required.")
@@ -363,12 +402,6 @@ def _validate_and_prepare_rows(
             row_errs.append(
                 f"Row {idx} [Visit/Claim #]: Invalid format '{claim_id}'. Use letters, digits, '-', '_', '/', '.' without spaces."
             )
-        elif claim_id.lower() in seen_claim_ids:
-            row_errs.append(
-                f"Row {idx} [Visit/Claim #]: Duplicate Visit/Claim # '{claim_id}' (already appears on Row {seen_claim_ids[claim_id.lower()]})."
-            )
-        else:
-            seen_claim_ids[claim_id.lower()] = idx
 
         # 2. Client Code
         c_code = norm.get("client_code", "")
@@ -460,35 +493,19 @@ def _validate_and_prepare_rows(
         elif aging_days is None or aging_days < 0 or aging_days > 3650:
             row_errs.append(f"Row {idx} [Aging Days]: Invalid integer '{days_raw}'. Enter a whole number between 0 and 3650.")
 
-        # 9. Aging Bucket
+        # 9. Aging Bucket (accepts standard & PM buckets like 181-365, 365+ and normalizes to canonical)
         bucket_raw = norm.get("aging_bucket", "")
-        aging_bucket = bucket_lookup.get(bucket_raw.lower(), "")
-        if not bucket_raw:
-            row_errs.append(f"Row {idx} [Aging Bucket]: Value is required.")
-        elif not aging_bucket:
-            row_errs.append(
-                f"Row {idx} [Aging Bucket]: Invalid value '{bucket_raw}'. Allowed: {', '.join(AGING_BUCKETS)}."
-            )
-        elif aging_days is not None and 0 <= aging_days <= 3650:
-            expected_bucket = bucket_from_days(aging_days)
-            if aging_bucket != expected_bucket:
-                row_errs.append(
-                    f"Row {idx} [Aging Bucket]: '{bucket_raw}' does not match Aging Days {aging_days} (expected '{expected_bucket}')."
-                )
+        aging_bucket, b_err = _validate_aging_bucket(bucket_raw, aging_days)
+        if b_err:
+            row_errs.append(f"Row {idx} [Aging Bucket]: {b_err}")
 
-        # 10. Action Code (client-specific; accepted as inputted)
-        act_raw = norm.get("action_code", "").strip()
-        if len(act_raw) > 80:
-            row_errs.append(f"Row {idx} [Action Code]: Value exceeds 80 characters.")
-        action_code = act_raw
+        # 10. Action Code (client-specific; accepted verbatim as inputted)
+        action_code = norm.get("action_code", "").strip()
 
-        # 11. Status Code (client-specific; accepted as inputted, only "Yet to address" triggers unworked logic)
+        # 11. Status Code (client-specific; accepted verbatim up to long notes, only "Yet to address" triggers unworked logic)
         stat_raw = norm.get("status_code", "").strip()
         if not stat_raw:
             row_errs.append(f"Row {idx} [Status Code]: Value is required.")
-            status_code = ""
-        elif len(stat_raw) > 80:
-            row_errs.append(f"Row {idx} [Status Code]: Value exceeds 80 characters.")
             status_code = ""
         else:
             status_code = "Yet to address" if is_yet_to_address(stat_raw) else stat_raw
@@ -501,19 +518,15 @@ def _validate_and_prepare_rows(
         elif tfl_limit is None or tfl_limit < 1 or tfl_limit > 730:
             row_errs.append(f"Row {idx} [TFL Limit]: Invalid days '{tfl_raw}'. Enter a whole number between 1 and 730.")
 
+        # 13. CPT (optional/standard CPT/HCPCS code per line)
+        cpt_code = norm.get("cpt_code", "").strip()
+
         if row_errs:
             errors.extend(row_errs)
             continue
 
         dos_iso = dos_parsed.isoformat()  # type: ignore[union-attr]
-        tfl_info = classify_tfl(dos_iso, tfl_limit or 180, status_code, fallback_aging_days=aging_days or 0, ref_today=today)
-        inv_status = "No Touch" if is_yet_to_address(status_code) else "In Progress"
-        priority = (
-            "Critical"
-            if (aging_days or 0) > 120 or (claim_balance or 0.0) >= 10000
-            else ("High" if (aging_days or 0) > 90 else "Medium")
-        )
-        prepared.append(
+        grouped_lines.setdefault(claim_id.lower(), []).append(
             {
                 "claim_id": claim_id,
                 "client_id": cid,
@@ -521,24 +534,69 @@ def _validate_and_prepare_rows(
                 "payer": payer,
                 "location": location,
                 "dos": dos_iso,
+                "cpt_code": cpt_code,
                 "claim_balance": float(claim_balance or 0.0),
                 "aging_days": int(aging_days or 0),
-                "aging_bucket": aging_bucket,
+                "aging_bucket": aging_bucket or bucket_from_days(int(aging_days or 0)),
                 "action_code": action_code,
                 "status_code": status_code,
-                "inv_status": inv_status,
-                "priority": priority,
                 "tfl_limit": int(tfl_limit or 180),
-                "nearing_tfl": tfl_info["nearing_tfl"],
-                "exceeding_tfl": tfl_info["exceeding_tfl"],
-                "tfl_days_remaining": tfl_info["tfl_days_remaining"],
-                "tfl_status": tfl_info["tfl_status"],
             }
         )
 
     if errors:
         summary = f"Upload rejected — {len(errors)} validation error(s) found. First issue: {errors[0]}"
         raise AgingValidationError(summary, errors[:50])
+
+    # Consolidate multi-CPT rows into unique Visit/Claim # records (sum balances, keep unique Visit/Claim # count)
+    prepared: List[Dict[str, Any]] = []
+    for lines in grouped_lines.values():
+        first = lines[0]
+        total_bal = round(sum(l["claim_balance"] for l in lines), 2)
+        max_days = max(l["aging_days"] for l in lines)
+        earliest_dos = min(l["dos"] for l in lines)
+        min_tfl = min(l["tfl_limit"] for l in lines)
+        cpts_joined = ", ".join(dict.fromkeys(l["cpt_code"] for l in lines if l["cpt_code"]))
+        actions_joined = ", ".join(dict.fromkeys(l["action_code"] for l in lines if l["action_code"]))
+
+        raw_statuses = [l["status_code"] for l in lines if l["status_code"]]
+        if raw_statuses and all(is_yet_to_address(s) for s in raw_statuses):
+            merged_status = "Yet to address"
+        else:
+            worked_statuses = list(dict.fromkeys(s for s in raw_statuses if not is_yet_to_address(s)))
+            merged_status = " | ".join(worked_statuses) if worked_statuses else "Yet to address"
+
+        merged_bucket = bucket_from_days(max_days)
+        tfl_info = classify_tfl(earliest_dos, min_tfl, merged_status, fallback_aging_days=max_days, ref_today=today)
+        inv_status = "No Touch" if is_yet_to_address(merged_status) else "In Progress"
+        priority = (
+            "Critical"
+            if max_days > 120 or total_bal >= 10000
+            else ("High" if max_days > 90 else "Medium")
+        )
+        prepared.append(
+            {
+                "claim_id": first["claim_id"],
+                "client_id": first["client_id"],
+                "mrn_chart": first["mrn_chart"],
+                "payer": first["payer"],
+                "location": first["location"],
+                "dos": earliest_dos,
+                "cpt_code": cpts_joined,
+                "claim_balance": total_bal,
+                "aging_days": max_days,
+                "aging_bucket": merged_bucket,
+                "action_code": actions_joined,
+                "status_code": merged_status,
+                "inv_status": inv_status,
+                "priority": priority,
+                "tfl_limit": min_tfl,
+                "nearing_tfl": tfl_info["nearing_tfl"],
+                "exceeding_tfl": tfl_info["exceeding_tfl"],
+                "tfl_days_remaining": tfl_info["tfl_days_remaining"],
+                "tfl_status": tfl_info["tfl_status"],
+            }
+        )
 
     return prepared, sorted(phi_stripped_set)
 
@@ -573,7 +631,7 @@ def import_aging_file(
         ) VALUES (?, ?, ?, ?, ?, 'Processing', ?)
         RETURNING id
         """,
-        (batch_code, file_name, default_client_id, uploaded_by, len(raw_rows), notes),
+        (batch_code, file_name, default_client_id, uploaded_by, len(prepared_rows), notes),
     )
     batch_id = cur.fetchone()[0]
 
@@ -589,6 +647,7 @@ def import_aging_file(
         payer = item["payer"]
         location = item["location"]
         dos = item["dos"]
+        cpt_code = item["cpt_code"]
         claim_balance = item["claim_balance"]
         billed_amount = claim_balance
         aging_days = item["aging_days"]
@@ -608,14 +667,14 @@ def import_aging_file(
             conn.execute(
                 """
                 UPDATE claims SET
-                    client_id=?, mrn_chart=?, payer=?, provider='', location=?, dos=?, billed_amount=?, claim_balance=?,
+                    client_id=?, mrn_chart=?, payer=?, provider='', location=?, dos=?, cpt_code=?, billed_amount=?, claim_balance=?,
                     aging_days=?, aging_bucket=?, worked_by='', last_touch_date='', priority=?, inventory_status=?,
                     action_code=?, status_code=?, nearing_tfl=?, exceeding_tfl=?, tfl_limit=?, tfl_days_remaining=?, tfl_status=?,
                     upload_batch_id=?, updated_at=CURRENT_TIMESTAMP
                 WHERE claim_id=?
                 """,
                 (
-                    cid, mrn_chart, payer, location, dos, billed_amount, claim_balance,
+                    cid, mrn_chart, payer, location, dos, cpt_code, billed_amount, claim_balance,
                     aging_days, aging_bucket, priority, inv_status,
                     action_code, status_code, nearing_tfl, exceeding_tfl, tfl_limit, tfl_days, tfl_status,
                     batch_id, claim_id,
@@ -626,13 +685,13 @@ def import_aging_file(
             conn.execute(
                 """
                 INSERT INTO claims (
-                    claim_id, client_id, mrn_chart, payer, provider, location, dos, billed_amount, claim_balance,
+                    claim_id, client_id, mrn_chart, payer, provider, location, dos, cpt_code, billed_amount, claim_balance,
                     aging_days, aging_bucket, worked_by, last_touch_date, priority, inventory_status,
                     action_code, status_code, nearing_tfl, exceeding_tfl, tfl_limit, tfl_days_remaining, tfl_status, upload_batch_id
-                ) VALUES (?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, '', '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, '', '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
-                    claim_id, cid, mrn_chart, payer, location, dos, billed_amount, claim_balance,
+                    claim_id, cid, mrn_chart, payer, location, dos, cpt_code, billed_amount, claim_balance,
                     aging_days, aging_bucket, priority, inv_status,
                     action_code, status_code, nearing_tfl, exceeding_tfl, tfl_limit, tfl_days, tfl_status, batch_id,
                 ),
@@ -693,7 +752,9 @@ def import_aging_file(
         "batch_id": batch_id,
         "batch_code": batch_code,
         "file_name": file_name,
-        "total_rows": len(raw_rows),
+        "total_rows": len(prepared_rows),
+        "cpt_lines": len(raw_rows),
+        "unique_claims": len(prepared_rows),
         "inserted_rows": inserted,
         "updated_rows": updated,
         "rejected_rows": 0,

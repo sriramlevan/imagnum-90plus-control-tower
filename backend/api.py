@@ -1869,7 +1869,7 @@ def handle_api_request(
                 ).fetchall()
             ]
             headers_row = [
-                "Visit/Claim #", "MRN / Chart #", "Client", "Payer", "Location", "DOS",
+                "Visit/Claim #", "MRN / Chart #", "Client", "Payer", "Location", "DOS", "CPT",
                 "Claim Balance", "Aging Days", "Aging Bucket", "Worked By",
                 "Inventory Status", "Action Code", "Status Code",
                 "TFL Limit", "TFL Status", "AI Score", "AI Next Action",
@@ -1879,7 +1879,7 @@ def handle_api_request(
                 sc = score_claim(r)
                 data_rows.append(
                     [
-                        r["claim_id"], r.get("mrn_chart", ""), r["client_name"], r["payer"], r["location"], r["dos"],
+                        r["claim_id"], r.get("mrn_chart", ""), r["client_name"], r["payer"], r["location"], r["dos"], r.get("cpt_code", ""),
                         r["claim_balance"], r["aging_days"], r["aging_bucket"], r["worked_by"] or "Unassigned",
                         r["inventory_status"], r["action_code"], r["status_code"],
                         r.get("tfl_limit", 180), r.get("tfl_status", ""),

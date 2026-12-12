@@ -43,7 +43,7 @@ export const SECTION_HELP = {
       {
         name: "Total 90+ AR",
         formula: "SUM(Claim Balance) WHERE Aging Days > 90",
-        details: "Includes 91-120, 121-180, and 180+ aging buckets. Card turns green <=5%, amber <=7.5%, red >7.5%.",
+        details: "Includes 91-120, 121-180, 181-365, and 365+ aging buckets. Card turns green <=5%, amber <=7.5%, red >7.5%.",
       },
       {
         name: "90+ Percentage",
@@ -131,7 +131,7 @@ export const SECTION_HELP = {
     purpose: "Four-bucket operational queue separating active claims into 90+, 61-90, 31-60, and 0-30 aging tabs ordered by balance and AI risk.",
     logic: [
       "All 4 tabs calculate live claim counts and dollar balances from open claims matching Global Control Tower Filters.",
-      "90+ Claims tab combines Aging Days > 90 (buckets 91-120, 121-180, and 180+).",
+      "90+ Claims tab combines Aging Days > 90 (buckets 91-120, 121-180, 181-365, and 365+).",
       "Inline edits to Worked By, Inv Status, or Action Code immediately save to the database, refresh monthly trends, and log to the Audit Trail.",
       "Multi-Select Routing: check any group of claims (e.g., 10 claims sharing one issue) and click 'Move Selected Claims to Finding Management' to route them to a Team Leader. Routed claims display a 'Moved to Finding' badge across all workqueues.",
       "Marking a claim 'Resolved' removes it from active queues, Executive Dashboard, and Leadership Dashboard.",
@@ -140,7 +140,7 @@ export const SECTION_HELP = {
       {
         name: "90+ Claims Tab Badge",
         formula: "COUNT & SUM(Claim Balance) WHERE Aging Days > 90",
-        details: "Combined backlog across 91-120, 121-180, and 180+ buckets.",
+        details: "Combined backlog across 91-120, 121-180, 181-365, and 365+ buckets.",
       },
       {
         name: "61-90 Claims Tab Badge",
@@ -394,7 +394,7 @@ export const SECTION_HELP = {
       "Required 13-Column Template: Visit/Claim #, Client Code, MRN / Chart #, Payer, Location, DOS, CPT, Claim Balance, Aging Days, Aging Bucket, Action Code, Status Code, TFL Limit.",
       "Multi-CPT Rollup: Multiple CPT rows sharing the same Visit/Claim # automatically roll up into 1 unique claim count (summing CPT line balances and joining unique CPT codes).",
       "PHI Guard auto-strips Patient Name, DOB, SSN, Member ID, Address, Phone, Email, Guarantor, and Admit/Discharge Dates (while preserving DOS & MRN / Chart #).",
-      "Validation Rules: rejects the file (no partial data saved) with exact row/column errors if unknown headers appear, Aging Bucket mismatches Aging Days (accepts 0-30, 31-60, 61-90, 91-120, 121-180, 180+, 181-365, 365+), DOS is invalid/future, Status Code is empty, or Client Code doesn't exist. Client-specific Status Code and Action Code values (including long status notes >80 chars) are accepted as inputted — only 'Yet to address' triggers No Touch, High Dollar, and TFL No-followup logic.",
+      "Validation Rules: rejects the file (no partial data saved) with exact row/column errors if unknown headers appear, Aging Bucket mismatches Aging Days (accepts 0-30, 31-60, 61-90, 91-120, 121-180, 181-365, 365+), DOS is invalid/future, Status Code is empty, or Client Code doesn't exist. Client-specific Status Code and Action Code values (including long status notes >80 chars) are accepted as inputted — only 'Yet to address' triggers No Touch, High Dollar, and TFL No-followup logic.",
       "Mistaken Batch Deletion: clicking Delete in Upload Batch History removes claims added solely by that batch (or restores prior snapshot values) and refreshes trends/KPIs.",
     ],
     cards: [

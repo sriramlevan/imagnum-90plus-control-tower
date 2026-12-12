@@ -1787,7 +1787,7 @@ async function renderAgingUpload(root) {
             <input type="file" id="aging-file-input" accept=".csv,.tsv,.xlsx" class="hidden" />
             <div style="font-size:28px;margin-bottom:6px">&#8679;</div>
             <strong>Click to select or drag &amp; drop Weekly Aging Report (.csv, .tsv, .xlsx)</strong>
-            <div style="font-size:12px;color:#64748b;margin-top:4px">Supports Visit/Claim #, Client Code, MRN / Chart #, Payer, Location, DOS, CPT, Claim Balance, Aging Days, Aging Bucket (incl. 181-365), Action Code, Status Code, TFL Limit</div>
+            <div style="font-size:12px;color:#64748b;margin-top:4px">Supports Visit/Claim #, Client Code, MRN / Chart #, Payer, Location, DOS, CPT, Claim Balance, Aging Days, Aging Bucket (incl. 181-365 &amp; 365+), Action Code, Status Code, TFL Limit</div>
           </div>
           <div id="upload-result-box" style="margin-top:12px"></div>
         `
@@ -1800,14 +1800,14 @@ async function renderAgingUpload(root) {
         <div style="display:flex;flex-wrap:wrap;gap:6px">
           ${[
             "Visit/Claim # (Unique Claim Rollup)", "Client / Client Code", "MRN / Chart #", "Payer", "Location", "DOS",
-            "CPT (Multi-CPT Rolled Up)", "Claim Balance", "Aging Days", "Aging Bucket (incl. 181-365)",
+            "CPT (Multi-CPT Rolled Up)", "Claim Balance", "Aging Days", "Aging Bucket (181-365 & 365+)",
             "Action Code", "Status Code", "TFL Limit (Auto Nearing/Exceeded)",
           ]
             .map((col) => `<span class="badge badge-info">&#10003; ${col}</span>`)
             .join("")}
         </div>
         <div style="margin-top:12px;font-size:12px;color:#64748b">
-          <strong>13-Field Validation &amp; Unique Visit/Claim # Rollup:</strong> Multiple CPT lines under the same <code>Visit/Claim #</code> are automatically rolled up into <strong>1 unique claim</strong> (summing balances and listing CPTs). Supports PM buckets like <code>181-365</code> / <code>365+</code> (mapped to <code>180+</code>) and any client-specific <code>Status Code</code> / <code>Action Code</code> (only <code>Yet to address</code> triggers No Touch, High Dollar, and TFL No-followup rules).<br/>
+          <strong>13-Field Validation &amp; Unique Visit/Claim # Rollup:</strong> Multiple CPT lines under the same <code>Visit/Claim #</code> are automatically rolled up into <strong>1 unique claim</strong> (summing balances and listing CPTs). Uses <code>0-30</code>, <code>31-60</code>, <code>61-90</code>, <code>91-120</code>, <code>121-180</code>, <code>181-365</code>, and <code>365+</code> buckets (and auto-splits any legacy <code>180+</code> label by Aging Days) and any client-specific <code>Status Code</code> / <code>Action Code</code> (only <code>Yet to address</code> triggers No Touch, High Dollar, and TFL No-followup rules).<br/>
           <strong>Auto-Stripped Patient PHI Columns:</strong> Patient Name, DOB, SSN, Member/Subscriber ID, Address, Phone, Email, Guarantor, and Admit/Discharge Dates.
         </div>
       </div>
@@ -1946,9 +1946,9 @@ async function renderAgingUpload(root) {
   document.getElementById("dl-sample-csv")?.addEventListener("click", () => {
     const csv = [
       "Visit/Claim #,Client Code,MRN / Chart #,Payer,Location,DOS,CPT,Claim Balance,Aging Days,Aging Bucket,Action Code,Status Code,TFL Limit",
-      "VST-9001,CLT-001,MRN-44101,UnitedHealthcare,Main Campus Clinic,01/01/2026,99213,8200,343,180+,ESC_PAYER,Yet to address,180",
-      "VST-9001,CLT-001,MRN-44101,UnitedHealthcare,Main Campus Clinic,01/01/2026,93000,6000,343,180+,ESC_PAYER,Yet to address,180",
-      "VST-9002,CLT-001,MRN-44102,Aetna,North Surgical Pavilion,01/01/2026,27447,7450,343,181-365,APPEAL_L1,CO-50 Med Necessity,180",
+      "VST-9001,CLT-001,MRN-44101,UnitedHealthcare,Main Campus Clinic,01/01/2026,99213,8200,343,181-365,ESC_PAYER,Yet to address,180",
+      "VST-9001,CLT-001,MRN-44101,UnitedHealthcare,Main Campus Clinic,01/01/2026,93000,6000,343,181-365,ESC_PAYER,Yet to address,180",
+      "VST-9002,CLT-001,MRN-44102,Aetna,North Surgical Pavilion,01/01/2026,27447,7450,390,365+,APPEAL_L1,CO-50 Med Necessity,180",
       "VST-9003,CLT-002,MRN-44103,BlueCross BlueShield,Downtown Outpatient,09/25/2026,99214,3100,76,61-90,PAYER_CALL,Yet to address,90",
       "VST-9004,CLT-003,MRN-44104,Cigna,Westside Imaging Center,09/20/2026,70553,21800,81,61-90,APPEAL_L1,CO-50 Med Necessity,90",
     ].join("\n");

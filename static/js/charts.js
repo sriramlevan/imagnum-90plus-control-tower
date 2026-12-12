@@ -4,12 +4,12 @@ import { escapeHtml, fmtCompactCurrency } from "./api.js";
 export function renderAgingBucketChart(buckets) {
   if (!buckets || !buckets.length) return "<div class='card-subtitle'>No aging data in current filter.</div>";
   const maxVal = Math.max(...buckets.map((b) => b.amount), 1);
-  const w = 520;
+  const w = 540;
   const h = 215;
-  const padL = 42;
+  const padL = 24;
   const padB = 34;
   const plotH = h - padB - 24;
-  const barW = 54;
+  const barW = 48;
   const gap = (w - padL - 20 - barW * buckets.length) / Math.max(buckets.length - 1, 1);
 
   const bars = buckets
@@ -17,7 +17,13 @@ export function renderAgingBucketChart(buckets) {
       const x = padL + i * (barW + gap);
       const bh = Math.max(4, (b.amount / maxVal) * plotH);
       const y = 20 + plotH - bh;
-      const fill = b.is_90_plus ? (b.bucket === "180+" ? "#e11d48" : "#f97316") : "#3b82f6";
+      const fill = b.is_90_plus
+        ? b.bucket === "365+"
+          ? "#be123c"
+          : b.bucket === "181-365"
+          ? "#e11d48"
+          : "#f97316"
+        : "#3b82f6";
       return `
         <g>
           <rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${barW}" height="${bh.toFixed(1)}" rx="6" fill="${fill}" opacity="0.92"/>

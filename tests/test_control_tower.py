@@ -719,6 +719,45 @@ class ControlTowerTests(unittest.TestCase):
         self.assertEqual(f_done["status"], "Completed")
         self.assertFalse(f_done["is_reminder_due"])
 
+    def test_async_bulk_upload_with_progress_percent(self) -> None:
+        import time
+        from datetime import date, timedelta
+
+        d120 = (date.today() - timedelta(days=120)).strftime("%Y-%m-%d")
+        rows_csv = [
+            "Visit/Claim #,Client Code,MRN / Chart #,Payer,Location,DOS,CPT,Claim Balance,Aging Days,Aging Bucket,Action Code,Status Code,TFL Limit"
+        ]
+        for i in range(1, 351):
+            rows_csv.append(
+                f"BULK-{i:04d},CLT-001,MRN-{i:04d},Aetna,Main Clinic,{d120},99213,1000,120,91-120,PAYER_CALL,Yet to address,180"
+            )
+        st, _, bd = self._call(
+            "POST",
+            "/api/aging-uploads?async=1",
+            {"file_name": "bulk_350.csv", "csv_text": "\n".join(rows_csv), "async": True},
+        )
+        self.assertEqual(st, 202)
+        job_id = json.loads(bd)["job_id"]
+
+        final_prog = {}
+        for _ in range(50):
+            st, _, pbd = self._call("GET", f"/api/aging-uploads/progress/{job_id}")
+            self.assertEqual(st, 200)
+            final_prog = json.loads(pbd)
+            if final_prog.get("status") in ("completed", "failed"):
+                break
+            time.sleep(0.05)
+
+        self.assertEqual(final_prog.get("status"), "completed")
+        self.assertEqual(final_prog.get("percent"), 100)
+        res = final_prog["result"]
+        self.assertEqual(res["unique_claims"], 350)
+        self.assertEqual(res["inserted_rows"], 350)
+
+        st, _, dbd = self._call("DELETE", f"/api/aging-uploads/{res['batch_id']}")
+        self.assertEqual(st, 200)
+        self.assertEqual(json.loads(dbd)["removed_claims"], 350)
+
 
 if __name__ == "__main__":
     unittest.main()

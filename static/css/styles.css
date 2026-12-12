@@ -577,6 +577,23 @@ th {
   border-bottom: 1px solid var(--border);
   white-space: nowrap;
 }
+.th-sort {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  background: transparent;
+  border: none;
+  padding: 0;
+  font: inherit;
+  color: inherit;
+  text-transform: inherit;
+  letter-spacing: inherit;
+  cursor: pointer;
+}
+.th-sort:hover { color: var(--primary); }
+.th-sort.active { color: var(--primary-dark); }
+.sort-ind { font-size: 10px; opacity: 0.45; }
+.th-sort.active .sort-ind { opacity: 1; color: var(--primary); }
 td {
   padding: 9px 10px;
   border-bottom: 1px solid #f1f5f9;

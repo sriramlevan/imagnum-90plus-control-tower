@@ -141,7 +141,10 @@ class ControlTowerTests(unittest.TestCase):
         # Leadership can view leadership & audit, cannot upload aging
         st, _, bd = self._call("GET", "/api/leadership", role="Leadership")
         self.assertEqual(st, 200)
-        self.assertGreaterEqual(json.loads(bd)["summary"]["total_clients"], 105)
+        lead_res = json.loads(bd)
+        self.assertGreaterEqual(lead_res["summary"]["total_clients"], 105)
+        self.assertIn("supervisors", lead_res["ops_scorecard"][0])
+        self.assertTrue(lead_res["ops_scorecard"][0]["supervisors"])
         st, _, _ = self._call("POST", "/api/aging-uploads", {"file_name": "x.csv", "csv_text": "Claim ID\n1"}, role="Leadership")
         self.assertEqual(st, 403)
 

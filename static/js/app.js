@@ -2982,12 +2982,22 @@ async function openAiEscalationModal(prefill = {}) {
   });
 }
 
+function formatAiAnswerHtml(text) {
+  return escapeHtml(text)
+    .replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>")
+    .replace(/`([^`]+)`/g, "<code style=\"background:#e2e8f0;padding:1px 4px;border-radius:4px;font-size:11.5px\">$1</code>");
+}
+
 async function sendAiQuery(question) {
   const log = document.getElementById("ai-chat-log");
   const uMsg = document.createElement("div");
   uMsg.className = "ai-msg user";
   uMsg.textContent = question;
   log.appendChild(uMsg);
+  const bMsg = document.createElement("div");
+  bMsg.className = "ai-msg bot";
+  bMsg.textContent = "Analyzing live Control Tower data...";
+  log.appendChild(bMsg);
   log.scrollTop = log.scrollHeight;
 
   try {
@@ -2995,12 +3005,18 @@ async function sendAiQuery(question) {
       method: "POST",
       body: { question, filters: state.filters },
     });
-    const bMsg = document.createElement("div");
-    bMsg.className = "ai-msg bot";
-    bMsg.textContent = res.answer;
-    log.appendChild(bMsg);
+    const modMeta = res.suggested_module && VIEW_META[res.suggested_module];
+    bMsg.innerHTML =
+      `<div>${formatAiAnswerHtml(res.answer || "")}</div>` +
+      (modMeta
+        ? `<div style="margin-top:8px"><button type="button" class="btn btn-sm btn-outline ai-jump-btn" data-view="${escapeHtml(res.suggested_module)}">Open ${escapeHtml(modMeta[0])} &rarr;</button></div>`
+        : "");
+    bMsg.querySelector(".ai-jump-btn")?.addEventListener("click", () => {
+      switchView(res.suggested_module);
+    });
     log.scrollTop = log.scrollHeight;
   } catch (err) {
+    bMsg.remove();
     showToast(err.message, "error");
   }
 }

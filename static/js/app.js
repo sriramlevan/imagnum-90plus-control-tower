@@ -1733,6 +1733,7 @@ async function renderAgingUpload(root) {
 
     <section class="card">
       <div class="card-header"><h3 class="card-title">Upload Batch History</h3></div>
+      <div id="delete-progress-box" style="margin-bottom:10px"></div>
       <div class="table-wrap">
         <table>
           <thead><tr><th>Batch Code</th><th>File Name</th><th>Client Scope</th><th>Uploaded By</th><th>Rows</th><th>Inserted / Updated</th><th>Total AR</th><th>90+ AR</th><th>Date</th>${canUpload ? "<th>Actions</th>" : ""}</tr></thead>
@@ -1802,19 +1803,37 @@ async function renderAgingUpload(root) {
       if (!window.confirm(`Delete mistaken upload "${fname}" (${bcode}) and remove/revert its claims from active inventory?`)) {
         return;
       }
+      root.querySelectorAll(".del-upload-btn").forEach((b) => (b.disabled = true));
       try {
-        const res = await apiFetch(`/api/aging-uploads/${btn.dataset.bid}`, { method: "DELETE" });
-        if (state.lastUploadSummary?.batch_code === bcode) {
-          state.lastUploadSummary = null;
+        renderJobProgress("delete-progress-box", "Deleting", fname, 5, `Starting deletion for ${bcode}...`, 0, 0, "delete");
+        const startRes = await apiFetch(`/api/aging-uploads/${btn.dataset.bid}?async=1`, { method: "DELETE" });
+        let res = startRes;
+        if (startRes.job_id) {
+          res = await pollAsyncJob(startRes.job_id, (prog) => {
+            renderJobProgress(
+              "delete-progress-box",
+              "Deleting",
+              fname,
+              prog.percent ?? 20,
+              prog.stage || "Deleting claims...",
+              prog.processed || 0,
+              prog.total || 0,
+              "delete"
+            );
+          });
         }
+        state.lastUploadSummary = { deleted_batch: true, ...res };
         await loadFilterOptions();
         showToast(
-          `Deleted ${res.batch_code}: ${res.removed_claims} claims removed, ${res.restored_claims} reverted`,
+          `100% Deleted ${res.batch_code}: ${res.removed_claims} claims removed, ${res.restored_claims} reverted`,
           "success"
         );
         await renderCurrentView();
       } catch (err) {
+        const dbox = document.getElementById("delete-progress-box");
+        if (dbox) dbox.innerHTML = `<span class="badge badge-danger">${escapeHtml(err.message)}</span>`;
         showToast(err.message, "error");
+        root.querySelectorAll(".del-upload-btn").forEach((b) => (b.disabled = false));
       }
     });
   });
@@ -1864,6 +1883,15 @@ async function renderAgingUpload(root) {
 function renderUploadResultBanner(res) {
   const box = document.getElementById("upload-result-box");
   if (!box) return;
+  if (res.deleted_batch) {
+    box.innerHTML = `
+      <div style="background:#fef2f2;border:1px solid #fecaca;color:#991b1b;padding:10px 12px;border-radius:8px;font-size:12.5px">
+        <strong>100% Deleted ${escapeHtml(res.file_name)} (${escapeHtml(res.batch_code)}):</strong>
+        ${res.removed_claims} claim(s) removed, ${res.restored_claims} claim(s) reverted to prior snapshot.
+      </div>
+    `;
+    return;
+  }
   const comp = res.comparison;
   const compLine = comp?.available
     ? `<div style="margin-top:6px"><strong>Weekly Comparison (${escapeHtml(comp.client_name)}):</strong> Closed in <strong>90+</strong>: <strong>${comp.closed_90_plus.count}</strong> (${fmtCurrency(comp.closed_90_plus.amount)}) &bull; Closed in <strong>&lt;90</strong>: <strong>${comp.closed_under_90.count}</strong> (${fmtCurrency(comp.closed_under_90.amount)})</div>`
@@ -1871,7 +1899,7 @@ function renderUploadResultBanner(res) {
   const cptMsg = res.cpt_lines && res.unique_claims ? ` (${res.cpt_lines} CPT line(s) rolled up into ${res.unique_claims} unique Visit/Claim #s)` : "";
   box.innerHTML = `
     <div style="background:#eff6ff;border:1px solid #bfdbfe;color:#1e3a8a;padding:10px 12px;border-radius:8px;font-size:12.5px">
-      <strong>Imported ${escapeHtml(res.file_name)} (${escapeHtml(res.batch_code)}):</strong>
+      <strong>100% Imported ${escapeHtml(res.file_name)} (${escapeHtml(res.batch_code)}):</strong>
       ${res.inserted_rows} inserted, ${res.updated_rows} updated${cptMsg} &bull; Total AR ${fmtCurrency(res.total_ar_amount)} &bull; 90+ AR ${fmtCurrency(res.ar_90_plus_amount)}
       ${res.phi_columns_stripped?.length ? `<div><strong>PHI Guard stripped:</strong> ${escapeHtml(res.phi_columns_stripped.join(", "))}</div>` : ""}
       ${compLine}
@@ -1986,28 +2014,54 @@ function renderWeeklyComparePanel(comp) {
   `;
 }
 
-function renderUploadProgress(fileName, percent, stageText, processed = 0, total = 0) {
-  const box = document.getElementById("upload-result-box");
+function renderJobProgress(boxId, verb, fileName, percent, stageText, processed = 0, total = 0, tone = "upload") {
+  const box = document.getElementById(boxId);
   if (!box) return;
   const pct = Math.max(0, Math.min(100, Math.round(Number(percent || 0))));
   const countLine = total > 0 ? `<span class="num"><strong>${processed.toLocaleString()}</strong> / ${total.toLocaleString()} claims</span>` : "";
+  const isDel = tone === "delete";
+  const bg = isDel ? "#fff1f2" : "#eef2ff";
+  const border = isDel ? "#fecdd3" : "#c7d2fe";
+  const textCol = isDel ? "#881337" : "#1e1b4b";
+  const subCol = isDel ? "#be123c" : "#4338ca";
+  const trackCol = isDel ? "#ffe4e6" : "#e0e7ff";
+  const barGrad = isDel ? "linear-gradient(90deg,#e11d48,#f97316)" : "linear-gradient(90deg,#4f46e5,#7c3aed)";
+
   box.innerHTML = `
-    <div style="background:#eef2ff;border:1px solid #c7d2fe;color:#1e1b4b;padding:14px 16px;border-radius:10px;font-size:12.5px">
+    <div style="background:${bg};border:1px solid ${border};color:${textCol};padding:14px 16px;border-radius:10px;font-size:12.5px">
       <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
         <div>
-          <strong>Uploading: ${escapeHtml(fileName)}</strong>
-          <div style="font-size:12px;color:#4338ca;margin-top:2px">${escapeHtml(stageText || "Processing...")}</div>
+          <strong>${escapeHtml(verb)}: ${escapeHtml(fileName)}</strong>
+          <div style="font-size:12px;color:${subCol};margin-top:2px">${escapeHtml(stageText || "Processing...")}</div>
         </div>
         <div style="text-align:right">
-          <div style="font-size:22px;font-weight:800;color:#4f46e5" class="num">${pct}%</div>
+          <div style="font-size:22px;font-weight:800;color:${subCol}" class="num">${pct}%</div>
           <div style="font-size:11px;color:#475569">${countLine}</div>
         </div>
       </div>
-      <div style="height:10px;background:#e0e7ff;border-radius:999px;overflow:hidden">
-        <div style="height:100%;width:${pct}%;background:linear-gradient(90deg,#4f46e5,#7c3aed);border-radius:999px;transition:width 0.25s ease"></div>
+      <div style="height:10px;background:${trackCol};border-radius:999px;overflow:hidden">
+        <div style="height:100%;width:${pct}%;background:${barGrad};border-radius:999px;transition:width 0.25s ease"></div>
       </div>
     </div>
   `;
+}
+
+function renderUploadProgress(fileName, percent, stageText, processed = 0, total = 0) {
+  renderJobProgress("upload-result-box", "Uploading", fileName, percent, stageText, processed, total, "upload");
+}
+
+async function pollAsyncJob(jobId, onTick) {
+  while (true) {
+    await new Promise((r) => setTimeout(r, 300));
+    const prog = await apiFetch(`/api/aging-uploads/progress/${encodeURIComponent(jobId)}`);
+    if (onTick) onTick(prog);
+    if (prog.status === "completed") return prog.result;
+    if (prog.status === "failed") {
+      const err = new Error(prog.error || "Operation failed.");
+      err.data = prog;
+      throw err;
+    }
+  }
 }
 
 function readFileAsBase64(file) {
@@ -2083,9 +2137,7 @@ async function handleUploadFile(file) {
     let res = startRes;
     if (startRes.job_id) {
       renderUploadProgress(file.name, startRes.percent || 25, startRes.stage || "Parsing & validating rows...", 0, 0);
-      while (true) {
-        await new Promise((r) => setTimeout(r, 300));
-        const prog = await apiFetch(`/api/aging-uploads/progress/${encodeURIComponent(startRes.job_id)}`);
+      res = await pollAsyncJob(startRes.job_id, (prog) => {
         renderUploadProgress(
           file.name,
           prog.percent ?? 50,
@@ -2093,16 +2145,7 @@ async function handleUploadFile(file) {
           prog.processed || 0,
           prog.total || 0
         );
-        if (prog.status === "completed") {
-          res = prog.result;
-          break;
-        }
-        if (prog.status === "failed") {
-          const err = new Error(prog.error || "Upload validation failed.");
-          err.data = prog;
-          throw err;
-        }
-      }
+      });
     }
 
     state.lastUploadSummary = res;

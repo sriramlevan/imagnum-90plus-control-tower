@@ -416,6 +416,7 @@ async function renderExecutiveDashboard(root) {
   const k = data.kpis;
   const ai = data.ai;
   const ps = ai.portfolio_summary;
+  const canEdit = hasPerm("edit_claims");
 
   document.getElementById("nav-hd-count").textContent = k.high_dollar_count;
   document.getElementById("nav-nt-count").textContent = k.no_touch_count;
@@ -590,9 +591,10 @@ async function renderExecutiveDashboard(root) {
                 <td><span class="badge badge-info">${escapeHtml(c.ai_action_code)}</span><div style="font-size:11px;color:#475569;max-width:240px">${escapeHtml(c.ai_recommendation)}</div></td>
                 <td class="num" style="color:#059669;font-weight:700">${fmtCurrency(c.ai_est_recovery)} <span style="font-size:11px;color:#64748b">(${c.ai_recovery_prob}%)</span></td>
                 <td>
-                  <div style="display:flex;gap:5px">
+                  <div style="display:flex;gap:5px;flex-wrap:wrap">
                     <button class="btn btn-sm btn-outline act-ai-esc" data-claim='${escapeHtml(JSON.stringify({ client_id: c.client_id, client_name: c.client_name, payer: c.payer, claim_id: c.claim_id, balance: c.claim_balance, status_code: c.status_code, tfl_days: c.tfl_days_remaining, nearing_tfl: c.nearing_tfl, exceeding_tfl: c.exceeding_tfl }))}'>AI Escalate</button>
                     <button class="btn btn-sm btn-ghost act-ai-find" data-claim='${escapeHtml(JSON.stringify({ client_id: c.client_id, claim_id: c.claim_id, balance: c.claim_balance, status_code: c.status_code, payer: c.payer }))}'>+ Finding</button>
+                    ${canEdit ? `<button class="btn btn-sm btn-danger act-del-claim" data-cid="${escapeHtml(c.claim_id)}">Delete</button>` : ""}
                   </div>
                 </td>
               </tr>`
@@ -612,8 +614,20 @@ async function renderExecutiveDashboard(root) {
   root.querySelectorAll(".act-ai-esc").forEach((btn) => {
     btn.addEventListener("click", () => openAiEscalationModal(JSON.parse(btn.dataset.claim)));
   });
+
+  document.getElementById("delete-selected-claims-btn")?.addEventListener("click", () => {
+    const ids = Array.from(root.querySelectorAll(".wq-chk:checked")).map((cb) => cb.value);
+    confirmAndDeleteClaims(ids, refreshFn);
+  });
+
+  root.querySelectorAll(".act-del-claim").forEach((btn) => {
+    btn.addEventListener("click", () => confirmAndDeleteClaims([btn.dataset.cid], refreshFn));
+  });
   root.querySelectorAll(".act-ai-find").forEach((btn) => {
     btn.addEventListener("click", () => openNewFindingModal(JSON.parse(btn.dataset.claim)));
+  });
+  root.querySelectorAll(".act-del-claim").forEach((btn) => {
+    btn.addEventListener("click", () => confirmAndDeleteClaims([btn.dataset.cid], () => renderExecutiveDashboard(root)));
   });
 }
 
@@ -732,8 +746,30 @@ async function renderLeadershipDashboard(root) {
 }
 
 /* ==================== SHARED WORKQUEUE TABLE & FINDING ROUTING ==================== */
+async function confirmAndDeleteClaims(claimIds, onDone) {
+  const ids = Array.from(new Set((claimIds || []).map((x) => String(x || "").trim()).filter(Boolean)));
+  if (!ids.length) return showToast("Select at least one claim to delete", "error");
+  const promptMsg =
+    ids.length === 1
+      ? `Delete claim "${ids[0]}" from active inventory? This removes it from all dashboards and workqueues.`
+      : `Delete ${ids.length} selected claims from active inventory? This removes them from all dashboards and workqueues.`;
+  if (!window.confirm(promptMsg)) return;
+  try {
+    const res =
+      ids.length === 1
+        ? await apiFetch(`/api/claims/${encodeURIComponent(ids[0])}`, { method: "DELETE" })
+        : await apiFetch("/api/claims/bulk-delete", { method: "POST", body: { claim_ids: ids } });
+    await loadFilterOptions();
+    showToast(`Deleted ${res.deleted_count ?? ids.length} claim(s)`, "success");
+    if (onDone) await onDone();
+  } catch (err) {
+    showToast(err.message, "error");
+  }
+}
+
 function renderWorkqueueToolbar() {
   const canFind = hasPerm("manage_findings");
+  const canEdit = hasPerm("edit_claims");
   return `
     <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin:10px 0 8px;padding:8px 12px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:10px">
       <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
@@ -742,7 +778,12 @@ function renderWorkqueueToolbar() {
             ? `<button type="button" class="btn btn-sm btn-ai" id="move-to-finding-btn">&#9873; Move Selected Claims to Finding Management</button>`
             : ""
         }
-        <span id="wq-selected-summary" style="font-size:12px;color:#475569">Select claims to route together under one Finding &amp; Team Leader</span>
+        ${
+          canEdit
+            ? `<button type="button" class="btn btn-sm btn-danger" id="delete-selected-claims-btn">&#128465; Delete Selected Claims</button>`
+            : ""
+        }
+        <span id="wq-selected-summary" style="font-size:12px;color:#475569">Select claims to route or delete from active inventory</span>
       </div>
       <label style="display:flex;align-items:center;gap:6px;font-size:12px;color:#475569;cursor:pointer">
         <input type="checkbox" id="toggle-hide-moved" ${state.hideMovedFindings ? "checked" : ""}/>
@@ -827,7 +868,10 @@ function renderWorkqueueTable(claims, canEdit, emptyMessage) {
               </td>
               <td style="max-width:220px;font-size:11.5px;color:#334155"><strong>${escapeHtml(c.ai_action_code)}:</strong> ${escapeHtml(c.ai_recommendation)}</td>
               <td>
-                <button class="btn btn-sm btn-outline act-ai-esc" data-claim='${escapeHtml(JSON.stringify({ client_id: c.client_id, client_name: c.client_name, payer: c.payer, claim_id: c.claim_id, balance: c.claim_balance, status_code: c.status_code, tfl_days: c.tfl_days_remaining, nearing_tfl: c.nearing_tfl, exceeding_tfl: c.exceeding_tfl }))}'>Escalate</button>
+                <div style="display:flex;gap:5px;flex-wrap:wrap">
+                  <button class="btn btn-sm btn-outline act-ai-esc" data-claim='${escapeHtml(JSON.stringify({ client_id: c.client_id, client_name: c.client_name, payer: c.payer, claim_id: c.claim_id, balance: c.claim_balance, status_code: c.status_code, tfl_days: c.tfl_days_remaining, nearing_tfl: c.nearing_tfl, exceeding_tfl: c.exceeding_tfl }))}'>Escalate</button>
+                  ${canEdit ? `<button class="btn btn-sm btn-danger act-del-claim" data-cid="${escapeHtml(c.claim_id)}">Delete</button>` : ""}
+                </div>
               </td>
             </tr>`
                   )
@@ -891,6 +935,15 @@ function bindWorkqueueEvents(root, claims, refreshFn) {
 
   root.querySelectorAll(".act-ai-esc").forEach((btn) => {
     btn.addEventListener("click", () => openAiEscalationModal(JSON.parse(btn.dataset.claim)));
+  });
+
+  document.getElementById("delete-selected-claims-btn")?.addEventListener("click", () => {
+    const ids = Array.from(root.querySelectorAll(".wq-chk:checked")).map((cb) => cb.value);
+    confirmAndDeleteClaims(ids, refreshFn);
+  });
+
+  root.querySelectorAll(".act-del-claim").forEach((btn) => {
+    btn.addEventListener("click", () => confirmAndDeleteClaims([btn.dataset.cid], refreshFn));
   });
 }
 

@@ -197,7 +197,9 @@ function bindShellEvents() {
     btn.addEventListener("click", () => {
       const view = btn.dataset.view;
       switchView(view);
-      setSidebarHidden(true);
+      if (window.innerWidth <= 860) {
+        document.getElementById("sidebar")?.classList.remove("open");
+      }
     });
   });
 

@@ -390,9 +390,10 @@ export const SECTION_HELP = {
     title: "Aging Upload & Weekly Comparison",
     purpose: "Weekly CSV/TSV/XLSX ingestion engine with PHI Guard, strict 12-field validation, batch deletion, and Week-over-Week closed claim analytics.",
     logic: [
-      "Required 12-Column Template: Visit/Claim #, Client Code, MRN / Chart #, Payer, Location, DOS, Claim Balance, Aging Days, Aging Bucket, Action Code, Status Code, TFL Limit.",
+      "Required 13-Column Template: Visit/Claim #, Client Code, MRN / Chart #, Payer, Location, DOS, CPT, Claim Balance, Aging Days, Aging Bucket, Action Code, Status Code, TFL Limit.",
+      "Multi-CPT Rollup: Multiple CPT rows sharing the same Visit/Claim # automatically roll up into 1 unique claim count (summing CPT line balances and joining unique CPT codes).",
       "PHI Guard auto-strips Patient Name, DOB, SSN, Member ID, Address, Phone, Email, Guarantor, and Admit/Discharge Dates (while preserving DOS & MRN / Chart #).",
-      "Validation Rules: rejects the file (no partial data saved) with exact row/column errors if unknown headers appear, Aging Bucket mismatches Aging Days, DOS is invalid/future, Status Code is empty, or Client Code doesn't exist. Client-specific Status Code and Action Code values are accepted as inputted — only 'Yet to address' triggers No Touch, High Dollar, and TFL No-followup logic.",
+      "Validation Rules: rejects the file (no partial data saved) with exact row/column errors if unknown headers appear, Aging Bucket mismatches Aging Days (accepts 0-30, 31-60, 61-90, 91-120, 121-180, 180+, 181-365, 365+), DOS is invalid/future, Status Code is empty, or Client Code doesn't exist. Client-specific Status Code and Action Code values (including long status notes >80 chars) are accepted as inputted — only 'Yet to address' triggers No Touch, High Dollar, and TFL No-followup logic.",
       "Mistaken Batch Deletion: clicking Delete in Upload Batch History removes claims added solely by that batch (or restores prior snapshot values) and refreshes trends/KPIs.",
     ],
     cards: [

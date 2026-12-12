@@ -742,6 +742,7 @@ function renderWorkqueueTable(claims, canEdit, emptyMessage) {
               <td><span class="badge ${c.ai_score >= 80 ? "badge-danger" : "badge-ai"} num">${c.ai_score}</span></td>
               <td>
                 <strong>${escapeHtml(c.claim_id)}</strong>
+                ${c.cpt_code ? `<div style="font-size:10.5px;color:#475569">CPT: ${escapeHtml(c.cpt_code)}</div>` : ""}
                 ${
                   c.moved_to_finding && c.finding_codes?.length
                     ? `<div style="margin-top:3px"><span class="badge badge-ai" title="Routed to Finding Management">Moved to Finding (${escapeHtml(c.finding_codes.join(", "))})</span></div>`
@@ -1681,7 +1682,7 @@ async function renderAgingUpload(root) {
             <input type="file" id="aging-file-input" accept=".csv,.tsv,.xlsx" class="hidden" />
             <div style="font-size:28px;margin-bottom:6px">&#8679;</div>
             <strong>Click to select or drag &amp; drop Weekly Aging Report (.csv, .tsv, .xlsx)</strong>
-            <div style="font-size:12px;color:#64748b;margin-top:4px">Supports Visit/Claim #, Client Code, MRN / Chart #, Payer, Location, DOS, Claim Balance, Aging Days, Aging Bucket, Action Code, Status Code, TFL Limit (auto-calculates Nearing TFL &le;15d &amp; TFL Exceeded)</div>
+            <div style="font-size:12px;color:#64748b;margin-top:4px">Supports Visit/Claim #, Client Code, MRN / Chart #, Payer, Location, DOS, CPT, Claim Balance, Aging Days, Aging Bucket (incl. 181-365), Action Code, Status Code, TFL Limit</div>
           </div>
           <div id="upload-result-box" style="margin-top:12px"></div>
         `
@@ -1693,15 +1694,15 @@ async function renderAgingUpload(root) {
         <div class="card-header"><h3 class="card-title">Supported BRD Column Mapping</h3></div>
         <div style="display:flex;flex-wrap:wrap;gap:6px">
           ${[
-            "Visit/Claim #", "Client / Client Code", "MRN / Chart #", "Payer", "Location", "DOS",
-            "Claim Balance", "Aging Days", "Aging Bucket",
+            "Visit/Claim # (Unique Claim Rollup)", "Client / Client Code", "MRN / Chart #", "Payer", "Location", "DOS",
+            "CPT (Multi-CPT Rolled Up)", "Claim Balance", "Aging Days", "Aging Bucket (incl. 181-365)",
             "Action Code", "Status Code", "TFL Limit (Auto Nearing/Exceeded)",
           ]
             .map((col) => `<span class="badge badge-info">&#10003; ${col}</span>`)
             .join("")}
         </div>
         <div style="margin-top:12px;font-size:12px;color:#64748b">
-          <strong>12-Field Validation:</strong> Every row is validated for required headers, matching <code>Client Code</code>, valid <code>DOS</code>, numeric <code>Claim Balance</code>/<code>Aging Days</code>/<code>TFL Limit</code>, matching <code>Aging Bucket</code>, and non-empty <code>Status Code</code>. Client-specific <code>Status Code</code> and <code>Action Code</code> values are accepted as inputted (only <code>Yet to address</code> triggers No Touch, High Dollar, and TFL No-followup rules).<br/>
+          <strong>13-Field Validation &amp; Unique Visit/Claim # Rollup:</strong> Multiple CPT lines under the same <code>Visit/Claim #</code> are automatically rolled up into <strong>1 unique claim</strong> (summing balances and listing CPTs). Supports PM buckets like <code>181-365</code> / <code>365+</code> (mapped to <code>180+</code>) and any client-specific <code>Status Code</code> / <code>Action Code</code> (only <code>Yet to address</code> triggers No Touch, High Dollar, and TFL No-followup rules).<br/>
           <strong>Auto-Stripped Patient PHI Columns:</strong> Patient Name, DOB, SSN, Member/Subscriber ID, Address, Phone, Email, Guarantor, and Admit/Discharge Dates.
         </div>
       </div>
@@ -1820,11 +1821,12 @@ async function renderAgingUpload(root) {
 
   document.getElementById("dl-sample-csv")?.addEventListener("click", () => {
     const csv = [
-      "Visit/Claim #,Client Code,MRN / Chart #,Payer,Location,DOS,Claim Balance,Aging Days,Aging Bucket,Action Code,Status Code,TFL Limit",
-      "VST-9001,CLT-001,MRN-44101,UnitedHealthcare,Main Campus Clinic,01/01/2026,14200,343,180+,ESC_PAYER,Yet to address,180",
-      "VST-9002,CLT-001,MRN-44102,Aetna,North Surgical Pavilion,01/01/2026,7450,343,180+,APPEAL_L1,CO-50 Med Necessity,180",
-      "VST-9003,CLT-002,MRN-44103,BlueCross BlueShield,Downtown Outpatient,09/25/2026,3100,76,61-90,PAYER_CALL,Yet to address,90",
-      "VST-9004,CLT-003,MRN-44104,Cigna,Westside Imaging Center,09/20/2026,21800,81,61-90,APPEAL_L1,CO-50 Med Necessity,90",
+      "Visit/Claim #,Client Code,MRN / Chart #,Payer,Location,DOS,CPT,Claim Balance,Aging Days,Aging Bucket,Action Code,Status Code,TFL Limit",
+      "VST-9001,CLT-001,MRN-44101,UnitedHealthcare,Main Campus Clinic,01/01/2026,99213,8200,343,180+,ESC_PAYER,Yet to address,180",
+      "VST-9001,CLT-001,MRN-44101,UnitedHealthcare,Main Campus Clinic,01/01/2026,93000,6000,343,180+,ESC_PAYER,Yet to address,180",
+      "VST-9002,CLT-001,MRN-44102,Aetna,North Surgical Pavilion,01/01/2026,27447,7450,343,181-365,APPEAL_L1,CO-50 Med Necessity,180",
+      "VST-9003,CLT-002,MRN-44103,BlueCross BlueShield,Downtown Outpatient,09/25/2026,99214,3100,76,61-90,PAYER_CALL,Yet to address,90",
+      "VST-9004,CLT-003,MRN-44104,Cigna,Westside Imaging Center,09/20/2026,70553,21800,81,61-90,APPEAL_L1,CO-50 Med Necessity,90",
     ].join("\n");
     const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
     const url = URL.createObjectURL(blob);
@@ -1862,10 +1864,11 @@ function renderUploadResultBanner(res) {
   const compLine = comp?.available
     ? `<div style="margin-top:6px"><strong>Weekly Comparison (${escapeHtml(comp.client_name)}):</strong> Closed in <strong>90+</strong>: <strong>${comp.closed_90_plus.count}</strong> (${fmtCurrency(comp.closed_90_plus.amount)}) &bull; Closed in <strong>&lt;90</strong>: <strong>${comp.closed_under_90.count}</strong> (${fmtCurrency(comp.closed_under_90.amount)})</div>`
     : "";
+  const cptMsg = res.cpt_lines && res.unique_claims ? ` (${res.cpt_lines} CPT line(s) rolled up into ${res.unique_claims} unique Visit/Claim #s)` : "";
   box.innerHTML = `
     <div style="background:#eff6ff;border:1px solid #bfdbfe;color:#1e3a8a;padding:10px 12px;border-radius:8px;font-size:12.5px">
       <strong>Imported ${escapeHtml(res.file_name)} (${escapeHtml(res.batch_code)}):</strong>
-      ${res.inserted_rows} inserted, ${res.updated_rows} updated &bull; Total AR ${fmtCurrency(res.total_ar_amount)} &bull; 90+ AR ${fmtCurrency(res.ar_90_plus_amount)}
+      ${res.inserted_rows} inserted, ${res.updated_rows} updated${cptMsg} &bull; Total AR ${fmtCurrency(res.total_ar_amount)} &bull; 90+ AR ${fmtCurrency(res.ar_90_plus_amount)}
       ${res.phi_columns_stripped?.length ? `<div><strong>PHI Guard stripped:</strong> ${escapeHtml(res.phi_columns_stripped.join(", "))}</div>` : ""}
       ${compLine}
     </div>

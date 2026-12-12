@@ -777,16 +777,19 @@ function renderWorkqueueTable(claims, canEdit, emptyMessage) {
               </td>
               <td>
                 <select class="inline-select clm-edit" data-cid="${escapeHtml(c.claim_id)}" data-field="status_code" ${!canEdit ? "disabled" : ""}>
-                  ${(state.options?.status_codes || [])
-                    .map((sc) => `<option value="${escapeHtml(sc)}" ${c.status_code === sc ? "selected" : ""}>${escapeHtml(sc)}</option>`)
-                    .join("")}
+                  ${(() => {
+                    const scOpts = Array.from(new Set([...(state.options?.status_codes || []), c.status_code].filter(Boolean)));
+                    return scOpts.map((sc) => `<option value="${escapeHtml(sc)}" ${c.status_code === sc ? "selected" : ""}>${escapeHtml(sc)}</option>`).join("");
+                  })()}
                 </select>
               </td>
               <td>
                 <select class="inline-select clm-edit" data-cid="${escapeHtml(c.claim_id)}" data-field="action_code" ${!canEdit ? "disabled" : ""}>
-                  ${(state.options?.action_codes || [])
-                    .map((a) => `<option value="${a}" ${c.action_code === a ? "selected" : ""}>${a}</option>`)
-                    .join("")}
+                  <option value="">—</option>
+                  ${(() => {
+                    const acOpts = Array.from(new Set([...(state.options?.action_codes || []), c.action_code].filter(Boolean)));
+                    return acOpts.map((a) => `<option value="${escapeHtml(a)}" ${c.action_code === a ? "selected" : ""}>${escapeHtml(a)}</option>`).join("");
+                  })()}
                 </select>
               </td>
               <td style="max-width:220px;font-size:11.5px;color:#334155"><strong>${escapeHtml(c.ai_action_code)}:</strong> ${escapeHtml(c.ai_recommendation)}</td>
@@ -1698,7 +1701,7 @@ async function renderAgingUpload(root) {
             .join("")}
         </div>
         <div style="margin-top:12px;font-size:12px;color:#64748b">
-          <strong>Strict 12-Field Validation:</strong> Every row is validated for required headers, matching <code>Client Code</code>, valid <code>DOS</code>, numeric <code>Claim Balance</code>/<code>Aging Days</code>/<code>TFL Limit</code>, matching <code>Aging Bucket</code>, canonical <code>Action Code</code>, and canonical <code>Status Code</code> (e.g. <code>Yet to address</code>). Unrecognized columns or invalid codes reject the upload cleanly.<br/>
+          <strong>12-Field Validation:</strong> Every row is validated for required headers, matching <code>Client Code</code>, valid <code>DOS</code>, numeric <code>Claim Balance</code>/<code>Aging Days</code>/<code>TFL Limit</code>, matching <code>Aging Bucket</code>, and non-empty <code>Status Code</code>. Client-specific <code>Status Code</code> and <code>Action Code</code> values are accepted as inputted (only <code>Yet to address</code> triggers No Touch, High Dollar, and TFL No-followup rules).<br/>
           <strong>Auto-Stripped Patient PHI Columns:</strong> Patient Name, DOB, SSN, Member/Subscriber ID, Address, Phone, Email, Guarantor, and Admit/Discharge Dates.
         </div>
       </div>
@@ -1996,6 +1999,7 @@ async function handleUploadFile(file) {
     });
     state.lastUploadSummary = res;
     if (clientId) state.compareClientId = clientId;
+    await loadFilterOptions();
     const strippedMsg = res.phi_columns_stripped?.length
       ? ` (PHI Guard stripped: ${res.phi_columns_stripped.join(", ")})`
       : "";

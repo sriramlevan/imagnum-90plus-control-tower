@@ -392,7 +392,7 @@ export const SECTION_HELP = {
     logic: [
       "Required 12-Column Template: Visit/Claim #, Client Code, MRN / Chart #, Payer, Location, DOS, Claim Balance, Aging Days, Aging Bucket, Action Code, Status Code, TFL Limit.",
       "PHI Guard auto-strips Patient Name, DOB, SSN, Member ID, Address, Phone, Email, Guarantor, and Admit/Discharge Dates (while preserving DOS & MRN / Chart #).",
-      "Strict All-or-Nothing Validation: rejects the file (no partial data saved) with exact row/column errors if unknown headers appear, Aging Bucket mismatches Aging Days, Status Code (e.g., 'Yettoaddress') or Action Code is invalid, DOS is invalid/future, or Client Code doesn't exist.",
+      "Validation Rules: rejects the file (no partial data saved) with exact row/column errors if unknown headers appear, Aging Bucket mismatches Aging Days, DOS is invalid/future, Status Code is empty, or Client Code doesn't exist. Client-specific Status Code and Action Code values are accepted as inputted — only 'Yet to address' triggers No Touch, High Dollar, and TFL No-followup logic.",
       "Mistaken Batch Deletion: clicking Delete in Upload Batch History removes claims added solely by that batch (or restores prior snapshot values) and refreshes trends/KPIs.",
     ],
     cards: [

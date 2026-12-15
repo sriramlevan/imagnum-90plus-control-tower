@@ -586,16 +586,34 @@ function sortRowsLocally(rows, sortObj) {
   });
 }
 
-function renderTopAiWorkqueueCard(claims, canEdit, limit = 10, showAiTabLink = false, sortKey = "dashboard") {
+function renderTopAiWorkqueueCard(claims, canEdit, limit = 20, showAiTabLink = false, sortKey = "ai_recommendations", portfolioSummary = null) {
   const activeSort = getSortState(sortKey, "ai_score", "desc");
   const sliced = sortRowsLocally((claims || []).slice(0, limit), activeSort);
+  const claims90 = sliced.filter((c) => Number(c.aging_days || 0) > 90);
+  const top90Bal = claims90.reduce((s, c) => s + Number(c.claim_balance || 0), 0);
+  const total90Ar = Number(portfolioSummary?.ar_90_plus || 0);
+  const totalAr = Number(portfolioSummary?.total_ar || 0);
+  const currPct90 = Number(portfolioSummary?.pct_90_plus ?? (totalAr > 0 ? (total90Ar / totalAr) * 100 : 0));
+  const shareOf90Pct = total90Ar > 0 ? (top90Bal / total90Ar) * 100 : 0;
+  const portfolio90DropPct = totalAr > 0 ? (top90Bal / totalAr) * 100 : 0;
+  const projectedPctAfterTop = totalAr > 0 ? Math.max(0, ((total90Ar - top90Bal) / totalAr) * 100) : 0;
+  const impactStrip = portfolioSummary
+    ? `<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:6px">
+        <span class="badge badge-ai num" title="Share of Total 90+ AR covered by these displayed claims">90+ Aging Share: ${shareOf90Pct.toFixed(2)}% (${fmtCurrency(top90Bal)} of ${fmtCurrency(total90Ar)})</span>
+        <span class="badge badge-success num" title="90+ Aging % drop if these claims are resolved">90+ Aging Impact: -${portfolio90DropPct.toFixed(2)}% (${currPct90.toFixed(2)}% &rarr; ${projectedPctAfterTop.toFixed(2)}%)</span>
+      </div>`
+    : "";
   return `
     <!-- Top AI Next-Best-Action Claims Table -->
-    <section class="card">
+    <section class="card" style="margin-top:14px">
       <div class="card-header">
         <div>
-          <h3 class="card-title">&#10024; AI Next-Best-Action Workqueue (Top ${limit} Highest-Leverage Claims)</h3>
-          <div class="card-subtitle">Scored 0-100 by Balance, TFL Window, No-Touch Status &amp; Recovery Probability &bull; Click any column header to sort</div>
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <h3 class="card-title">&#10024; AI Next-Best-Action Workqueue (Top ${limit} Highest-Leverage Claims)</h3>
+            <span class="badge badge-neutral num">${sliced.length} claims</span>
+          </div>
+          <div class="card-subtitle">Scored 0-100 by Balance, TFL Window, No-Touch Status &amp; Recovery Probability &bull; ${claims90.length} of ${sliced.length} claims in 90+ Aging (${fmtCurrency(top90Bal)}) &bull; Click any column header to sort</div>
+          ${impactStrip}
         </div>
         <div style="display:flex;gap:8px;flex-wrap:wrap">
           ${showAiTabLink ? `<button class="btn btn-sm btn-ai" data-goto="ai_recommendations">&#10024; AI Recommendations Tab &rarr;</button>` : ""}
@@ -767,7 +785,7 @@ async function renderAiRecommendations(root) {
       </div>
     </section>
 
-    ${renderTopAiWorkqueueCard(ai.top_claim_recommendations, canEdit, 20, false, "ai_recommendations")}
+    ${renderTopAiWorkqueueCard(ai.top_claim_recommendations, canEdit, 20, false, "ai_recommendations", ps)}
   `;
 
   bindDashboardQuickActions(root, () => renderAiRecommendations(root), "ai_recommendations", "ai_score", "desc");

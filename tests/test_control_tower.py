@@ -798,6 +798,8 @@ class ControlTowerTests(unittest.TestCase):
         self.assertIn('data-view="ai_recommendations"', index_html)
         self.assertIn("renderAiRecommendations", app_js)
         self.assertEqual(app_js.count("confirmAndDeleteClaims(ids, refreshFn)"), 1)
+        exec_block = app_js[app_js.index("async function renderExecutiveDashboard") : app_js.index("const DEFAULT_SORT_DIRS")]
+        self.assertNotIn("renderTopAiWorkqueueCard", exec_block)
 
     def test_delete_single_and_bulk_claims(self) -> None:
         st, _, bd = self._call("GET", "/api/claims?page_size=5")

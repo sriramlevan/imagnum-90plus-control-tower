@@ -439,9 +439,6 @@ async function renderExecutiveDashboard(root) {
   const q = buildQuery(state.filters);
   const data = await apiFetch(`/api/dashboard${q}`);
   const k = data.kpis;
-  const ai = data.ai;
-  const ps = ai.portfolio_summary;
-  const canEdit = hasPerm("edit_claims");
 
   document.getElementById("nav-hd-count").textContent = k.high_dollar_count;
   document.getElementById("nav-nt-count").textContent = k.no_touch_count;
@@ -531,11 +528,11 @@ async function renderExecutiveDashboard(root) {
         ${renderHorizontalBars(data.status_breakdown, "status_code", "amount", "#e11d48")}
       </div>
     </section>
-
-    ${renderTopAiWorkqueueCard(ai.top_claim_recommendations, canEdit, 10, true, "dashboard")}
   `;
 
-  bindDashboardQuickActions(root, () => renderExecutiveDashboard(root), "dashboard", "ai_score", "desc");
+  root.querySelectorAll("[data-goto]").forEach((el) => {
+    el.addEventListener("click", () => switchView(el.dataset.goto));
+  });
 }
 
 const DEFAULT_SORT_DIRS = {
